@@ -1,3 +1,52 @@
+# RELEASE NOTES — V9.1.1
+Ngày cập nhật: 29/11/2026
+Thay đổi sau bản 9.1.0 ngày 24/11/2026.
+
+## Tính năng mới
+
+- **Ngữ cảnh & nhân vật:** Nâng nhận diện người nói lên Nemotron-3. Có popup sửa hồ sơ, xưng hô, chọn giọng, chuyển lời thoại giữa nhân vật và dịch lại các câu đã chọn. Lưu theo project.
+- **Cập nhật xưng hô khi dịch:** Bổ sung thông tin mới có bằng chứng; các thay đổi mâu thuẫn hoặc đụng tới hồ sơ đã sửa thủ công được đưa vào danh sách cần duyệt.
+- **Ưu tiên nhịp đọc:** Thêm chế độ đồng bộ giọng tự nhiên, tùy chọn tự kéo dài video cho khớp lời đọc.
+- **MCP:** Cho AI agent gọi chép lời, OCR, dịch, tạo giọng và lấy tài nguyên mà không cần mở editor.
+
+## Cải tiến
+
+- **GPT/Gemini Web:** Giữ hội thoại trong từng cửa sổ, giảm gửi lặp prompt; chỉ bổ sung ngữ cảnh khi có thay đổi.
+- **OmniVoice:** Nâng audio.cpp lên v0.9.6, giữ model Q8 và CUDA 12. [Benchmark trên RTX 2060](docs/omnivoice-runtime-benchmark-2026-11-29.md) giảm thời gian khoảng 26% với CUDA, 16% với Vulkan.
+- **ElevenLabs:** Lọc giọng theo ngôn ngữ và ghi nhớ danh sách model.
+- Tối ưu Fit Voice, giảm vẽ lại timeline, gọn giao diện cài đặt và bỏ tự động tô từ khóa.
+
+## Sửa lỗi
+
+- Sửa crash khi chuyển/gộp lời thoại; giữ lựa chọn nhận diện người nói và hiển thị đủ số câu trong popup Ngữ cảnh.
+- Cải thiện mốc thời gian chép lời, sửa dùng nhầm audio khi chuyển video và dùng nhầm cache khi đổi engine/chế độ giọng đọc.
+- Giữ bản dịch hợp lệ khi riêng phần cập nhật ngữ cảnh bị lỗi.
+
+**Sau cập nhật:** Reload extension; tải lại runtime OmniVoice đang dùng trong Quản lý tài nguyên.
+
+# RELEASE NOTES — V9.1.0
+
+## Tính năng mới
+
+- **Tóm tắt video** từ lời thoại đã trích xuất. Nhấn **Tạo tóm tắt** để xem nội dung chính và các nhân vật được nhận diện.
+- **Trình dựng recap** cho phép AI đề xuất cảnh và lời dẫn. Có thể chỉnh điểm cắt của từng cảnh, bật chống trùng cảnh, chọn giọng đọc, tạo audio và xem trước toàn bộ recap. Khi chọn sử dụng, CapCap mở video recap trong project mới và cho phép tạo phụ đề từ lời dẫn.
+- **Chọn bước xử lý** trước khi chạy toàn bộ quy trình. Có thể chỉ tạo phụ đề rồi chỉnh kiểu chữ và xuất video.
+- **Âm thanh xuất** có ba mức. Tiết kiệm dùng 16 kHz mono ở 64 kbps. Tiêu chuẩn (mặc định) và Cao dùng 48 kHz stereo, lần lượt ở 128 và 256 kbps. Lựa chọn được lưu theo project và áp dụng cho cả Xem nhanh 5 giây và video xuất.
+- **Layer hình ảnh** hỗ trợ thêm ảnh phủ và kéo đổi thứ tự các track phủ trên timeline. Blur tiếp tục bám vào video để che phụ đề gốc.
+
+## Cải tiến
+
+- Tab Bố cục video hiển thị các layer của từng mẫu ngay trong phần xem trước. Có thể lưu bố cục riêng và dùng lại trên video khác.
+- CapCap lưu bản xem trước recap để có thể mở lại. Phụ đề từ lời dẫn mặc định tắt.
+- Giữ chất lượng nguồn khi ghép giọng đọc và trộn âm thanh. Mức Tiêu chuẩn và Cao giữ âm thanh stereo nếu có trong video gốc.
+- Khi chọn dịch vụ giọng nói CapCut, ứng dụng nhắc một lần mỗi phiên rằng cả kết nối Web và PC đều phụ thuộc dịch vụ trực tuyến và có thể hết thời gian chờ. Danh mục giọng ElevenLabs có thể làm mới thủ công.
+
+## Sửa lỗi
+
+- Đồng bộ thứ tự hiển thị mask và logo khi phát video, giảm việc vẽ lại các layer trong preview.
+- Cải thiện việc đọc phản hồi JSON từ trình duyệt khi tạo tóm tắt và kịch bản recap.
+- Xử lý đỉnh âm lượng khi trộn để giảm méo tiếng trong bản xuất. Sửa lỗi lấy kích thước video khi tạo phụ đề cho Xem nhanh 5 giây.
+
 # RELEASE NOTES — V9.0.1
 
 ## Tính năng mới

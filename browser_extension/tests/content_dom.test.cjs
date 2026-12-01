@@ -6,10 +6,12 @@ const { JSDOM } = require('jsdom');
 
 function load(html) {
   const dom = new JSDOM(html, { url: 'https://chatgpt.com/', runScripts: 'outside-only' });
-  dom.window.chrome = { runtime: { onMessage: { addListener() {} } } };
+  let listener;
+  dom.window.chrome = { runtime: { onMessage: { addListener(fn) { listener = fn; } } } };
   const source = fs.readFileSync(path.join(__dirname, '../content.js'), 'utf8');
   dom.window.eval(source.replace(/\}\)\(\);\s*$/, 'window.bridgeTest = { ChatGPT, Gemini, waitForReplyComplete, startFreshChat }; })();'));
   return { dom, chat: dom.window.bridgeTest.ChatGPT, gemini: dom.window.bridgeTest.Gemini,
+    send: request => new Promise(resolve => listener(request, {}, resolve)),
     waitForReplyComplete: dom.window.bridgeTest.waitForReplyComplete, startFreshChat: dom.window.bridgeTest.startFreshChat };
 }
 
@@ -31,6 +33,33 @@ test('all markdown blocks are retained without duplicating nested prose', () => 
   try {
     const text = chat.getAssistantText(chat.getAssistantMessages()[0]);
     assert.equal(text, 'Character A\n\nA calls B anh.');
+  } finally { dom.window.close(); }
+});
+
+test('ChatGPT reads structured JSON from code without surrounding prose, headers or line numbers', () => {
+  const { dom, chat } = load(`
+    <article data-turn="assistant"><div data-dil-response>
+      <p>Here is the recap.</p>
+      <pre><code>{"example":true}</code></pre>
+      <div data-d-component="code-block"><div>JSON <button>Copy code</button></div>
+        <pre><code><div><span data-line-number>1</span>{</div>
+          <div><span data-line-number>2</span>"segments":[{"narration":"Line {1}","cue_ids":[2]}]</div>
+          <div><span data-line-number>3</span>}</div></code></pre>
+      </div><p>Done.</p>
+    </div></article>
+  `);
+  try {
+    const node = chat.latestReply();
+    assert.deepEqual(JSON.parse(chat.getAssistantText(node, 'segments')),
+      { segments: [{ narration: 'Line {1}', cue_ids: [2] }] });
+    assert.match(chat.getAssistantText(node), /Here is the recap/);
+  } finally { dom.window.close(); }
+});
+
+test('Gemini reads structured JSON from a code block in the latest turn', () => {
+  const { dom, gemini } = load('<model-response><p>Result:</p><pre><code>{"hooks":["a","b","c"]}</code></pre></model-response>');
+  try {
+    assert.equal(gemini.getResponseText(gemini.latestReply(), 'hooks'), '{"hooks":["a","b","c"]}');
   } finally { dom.window.close(); }
 });
 
@@ -265,3 +294,104 @@ test('fresh-chat setup refuses an unchanged old conversation', async () => {
     await assert.rejects(startFreshChat('chatgpt', false), /Cannot verify empty chat/);
   } finally { dom.window.close(); }
 });
+
+function translationHarness(platform) {
+  const env = load('<main></main>');
+  env.dom.reconfigure({ url: platform === 'chatgpt'
+    ? 'https://chatgpt.com/?temporary-chat=true' : 'https://gemini.google.com/app' });
+  const api = platform === 'chatgpt' ? env.chat : env.gemini;
+  const sent = [];
+  api.latestReply = () => env.dom.window.document.querySelector('main').lastElementChild;
+  api.isGenerating = () => false;
+  api.isTemporaryChat = () => true;
+  api.typeAndSend = async prompt => {
+    sent.push(prompt);
+    const node = env.dom.window.document.createElement('div');
+    node.textContent = '1. Translation';
+    env.dom.window.document.querySelector('main').appendChild(node);
+    return node.textContent;
+  };
+  const request = (id, shared = 'Approved rules', session = 'worker-1') => ({
+    action: 'CAPCAP_TRANSLATE', platform, session_id: session, task_id: id,
+    temporary_chat: true, reuse_chat: true, shared_prompt: shared,
+    batch_prompt: `Return exactly 1 numbered line\n1. ${id}`,
+    prompt: `${shared}\n\nReturn exactly 1 numbered line\n1. ${id}`
+  });
+  const state = req => env.send({ ...req, action: 'CAPCAP_CHAT_STATE' });
+  return { ...env, api, sent, request, state };
+}
+
+for (const platform of ['chatgpt', 'gemini']) {
+  test(`${platform}: context additions are sent only when that window lacks a revision`, async () => {
+    const env = translationHarness(platform);
+    try {
+      await env.send(env.request('first'));
+      const second = { ...env.request('second'), context_updates: [{ version: 1, text: 'Address A as anh' }] };
+      await env.send(second);
+      assert.match(env.sent.at(-1), /Address A as anh/);
+      await env.send({ ...second, task_id: 'third', batch_prompt: 'Third batch' });
+      assert.equal(env.sent.at(-1), 'Third batch');
+      await env.send({ ...second, task_id: 'fourth', context_updates: [
+        { version: 1, text: 'Address A as anh' }, { version: 2, text: 'A is a senior' }
+      ] });
+      assert.match(env.sent.at(-1), /A is a senior/);
+      assert.doesNotMatch(env.sent.at(-1), /Address A as anh/);
+    } finally { env.dom.window.close(); }
+  });
+
+  test(`${platform}: shared instructions are sent once while each batch keeps its own contract`, async () => {
+    const env = translationHarness(platform);
+    try {
+      const first = env.request('first');
+      assert.equal((await env.state(first)).can_continue, false);
+      assert.match((await env.send(first)).diagnostics, /prompt_mode=full/);
+      const second = env.request('second');
+      assert.equal((await env.state(second)).can_continue, true);
+      const result = await env.send(second);
+      assert.match(result.diagnostics, /prompt_mode=continuation/);
+      assert.deepEqual(env.sent, [first.prompt, second.batch_prompt]);
+      assert.equal(env.sent.filter(prompt => prompt.includes('Approved rules')).length, 1);
+    } finally { env.dom.window.close(); }
+  });
+
+  test(`${platform}: changed rules, session or conversation always restores the full prompt`, async () => {
+    const env = translationHarness(platform);
+    try {
+      await env.send(env.request('first'));
+      const changed = env.request('changed', 'Corrected address rules');
+      assert.equal((await env.state(changed)).can_continue, false);
+      await env.send(changed);
+      assert.equal(env.sent.at(-1), changed.prompt);
+      const otherSession = env.request('other', 'Corrected address rules', 'worker-2');
+      assert.equal((await env.state(otherSession)).can_continue, false);
+      await env.send(otherSession);
+      assert.equal(env.sent.at(-1), otherSession.prompt);
+      env.dom.window.document.querySelector('main').replaceChildren();
+      const afterReset = env.request('reset', 'Corrected address rules', 'worker-2');
+      assert.equal((await env.state(afterReset)).can_continue, false);
+      await env.send(afterReset);
+      assert.equal(env.sent.at(-1), afterReset.prompt);
+      const afterNavigation = env.request('navigation', 'Corrected address rules', 'worker-2');
+      env.dom.reconfigure({ url: `${env.dom.window.location.href}#another-chat` });
+      assert.equal((await env.state(afterNavigation)).can_continue, false);
+    } finally { env.dom.window.close(); }
+  });
+
+  test(`${platform}: a failed reply or cancellation never leaves reusable instructions`, async () => {
+    const env = translationHarness(platform);
+    try {
+      await env.send(env.request('first'));
+      const succeed = env.api.typeAndSend;
+      env.api.typeAndSend = async () => { throw Error('No response'); };
+      assert.equal((await env.send(env.request('failed'))).success, false);
+      assert.equal((await env.state(env.request('retry'))).can_continue, false);
+      env.api.typeAndSend = succeed;
+      const retry = env.request('retry');
+      await env.send(retry);
+      assert.equal(env.sent.at(-1), retry.prompt);
+      assert.equal((await env.state({ ...retry, prompt_scope: 'new-run' })).can_continue, false);
+      await env.send({ action: 'CAPCAP_ABORT' });
+      assert.equal((await env.state(env.request('after-cancel'))).can_continue, false);
+    } finally { env.dom.window.close(); }
+  });
+}

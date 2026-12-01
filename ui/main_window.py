@@ -16,9 +16,8 @@ from PySide6.QtWidgets import (
                              QFileDialog, QTextEdit, QComboBox, QCheckBox,
                              QFrame, QProgressBar, QMessageBox,
                              QScrollArea,
-                             QColorDialog, QTabWidget, QDialog, QSizePolicy, QInputDialog, QLayout,
-                             QSpinBox, QDoubleSpinBox)
-from PySide6.QtCore import Qt, QUrl, QTimer, QSettings, QEvent, Signal, QPoint, QRect, QSize
+                             QColorDialog, QTabWidget, QDialog, QSizePolicy, QInputDialog, QLayout)
+from PySide6.QtCore import Qt, QUrl, QTimer, QSettings, QEvent, Signal, QSignalBlocker, QPoint, QRect, QSize
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QFontInfo, QIcon, QImage, QKeySequence, QPixmap, QShortcut, QTextCursor
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 
@@ -34,6 +33,9 @@ from language_support import (
     voice_matches_language, elevenlabs_supports_language,
 )
 from services import GUIProjectBridge, ProjectService, ResourceDownloadService, VoiceCatalogService
+from services.gui_project_bridge import mark_tts_skipped, uses_original_subtitles
+from audio_output import normalize_audio_quality
+from utils.capcut_notice import watch_capcut_selection
 from controllers import PipelineController, PreviewController, SubtitleController
 from helpers import (
     build_guidance_state,
@@ -48,7 +50,6 @@ from helpers import (
     parse_srt_to_segments,
     validate_srt_text,
 )
-from new_highlight_selector import auto_select_matches
 from video_processor import srt_to_ass
 from audio_mixer import ffprobe_wav_duration
 from utils.display_utils import (
@@ -87,12 +88,20 @@ from utils.media_utils import (
     update_frame_preview_thumbnail as update_frame_preview_thumbnail_impl,
 )
 from utils.settings_utils import (
-    get_asr_filter_settings,
     load_user_settings as load_user_settings_impl,
-    persist_asr_filter_settings,
     save_user_settings as save_user_settings_impl,
 )
+from utils.bootstrap_media_backend import _BootstrapMediaBackend
 from views import build_main_window_ui
+from views.editor_stylesheet import EDITOR_STYLESHEET
+from views.feedback_dialog import show_feedback_dialog
+from views.normalizer_dict_dialog import show_normalizer_dict_dialog
+from views.model_settings_dialog import (
+    _update_workers_combo_state,
+    format_elevenlabs_sub_label,
+    show_model_settings_dialog,
+    update_elevenlabs_workers_combo_state,
+)
 from widgets.progress_dialog import BackgroundableProgressDialog
 from widgets.spin_boxes import ReliableDoubleSpinBox
 from widgets.subtitle_editor_dialog import SubtitleEditorDialog
@@ -111,9 +120,6 @@ from worker_adapters import (
     TimelineWaveformWorker,
     AlternateRangeTranscriptionWorker,
 )
-from worker_adapters.elevenlabs_workers import (
-    ElevenLabsSettingsSyncWorker,
-)
 
 try:
     from ui.i18n import current_source_text, localize_widget_tree, set_current_source_text, t
@@ -129,142 +135,6 @@ from audio_mixer import mix_voice_with_background
 
 def _default_asr_engine() -> str:
     return "sensevoice"
-
-
-class _BootstrapMediaBackend:
-    backend_name = "bootstrap"
-    _source_path = ""
-
-    def setSource(self, source):
-        self._source_path = ""
-
-    def play(self):
-        return None
-
-    def pause(self):
-        return None
-
-    def stop(self):
-        return None
-
-    def setPosition(self, position):
-        return None
-
-    def position(self):
-        return 0
-
-    def duration(self):
-        return 0
-
-    def playbackState(self):
-        return QMediaPlayer.StoppedState
-
-    def is_playing(self):
-        return False
-
-    def set_subtitle_file(self, subtitle_path, subtitle_style=None):
-        return None
-
-    def clear_subtitle(self):
-        return None
-
-    def set_audio_file(self, audio_path):
-        return None
-
-    def clear_audio(self):
-        return None
-
-    def set_original_audio_file(self, audio_path):
-        return None
-
-    def _clear_original_audio(self):
-        return None
-
-    def set_blur_region(self, blur_region=None):
-        return None
-
-    def clear_blur_region(self):
-        return None
-
-    def set_volume(self, percent):
-        return None
-
-    def volume(self):
-        return 100
-
-    def set_muted(self, muted):
-        return None
-
-    def is_muted(self):
-        return False
-
-    def set_mute_original(self, muted):
-        return None
-
-    def set_mute_dubbed(self, muted):
-        return None
-
-    def is_original_muted(self):
-        return False
-
-    def is_dubbed_muted(self):
-        return False
-
-    def set_original_volume(self, percent):
-        return None
-
-    def set_dubbed_volume(self, percent):
-        return None
-
-    def original_volume(self):
-        return 100
-
-    def dubbed_volume(self):
-        return 100
-
-    def set_playback_rate(self, rate):
-        return None
-
-    def playback_rate(self):
-        return 1.0
-
-
-def _update_workers_combo_state(combo, tier: str = "free") -> None:
-    """Enable or disable worker options based on ElevenLabs subscription tier.
-    Options 3 and 4 (indices 2 and 3) are restricted to paid tiers.
-    """
-    is_free = str(tier or "free").strip().lower() in ("free", "")
-    w_model = combo.model() if hasattr(combo, "model") else None
-    if w_model is not None and hasattr(w_model, "item"):
-        for idx in (2, 3):  # 3 and 4 workers
-            it = w_model.item(idx)
-            if it is not None:
-                it.setEnabled(not is_free)
-    if is_free and hasattr(combo, "currentIndex") and combo.currentIndex() > 1:
-        combo.setCurrentIndex(1)
-
-
-def update_elevenlabs_workers_combo_state(combo, tier: str = "free") -> None:
-    return _update_workers_combo_state(combo, tier)
-
-
-def format_elevenlabs_sub_label(sub_info_dict, api_key_str: str = "") -> str:
-    """Format ElevenLabs user subscription information with thousand separators."""
-    if isinstance(sub_info_dict, dict) and sub_info_dict.get("tier"):
-        tier_str = str(sub_info_dict.get("tier", "")).capitalize()
-        raw_count = sub_info_dict.get("character_count", 0) or 0
-        raw_limit = sub_info_dict.get("character_limit", 0) or 0
-        try:
-            c_count = f"{int(raw_count):,}"
-        except (ValueError, TypeError):
-            c_count = str(raw_count)
-        try:
-            c_limit = f"{int(raw_limit):,}"
-        except (ValueError, TypeError):
-            c_limit = str(raw_limit)
-        return t("Plan: {tier} | Used: {used} / {limit} characters", tier=tier_str, used=c_count, limit=c_limit)
-    else:
-        return t("Plan: Free | Used: 0 / 0 characters") if api_key_str else t("Plan: Not connected")
 
 
 class VideoTranslatorGUI(QMainWindow):
@@ -302,411 +172,7 @@ class VideoTranslatorGUI(QMainWindow):
         self._responsive_layout_mode = "desktop"
         self._initial_layout_finalized = False
         
-        # Stylesheet for Premium Dark Mode
-        self.setStyleSheet("""
-            QMainWindow {
-                background-color: #101826;
-            }
-            QWidget {
-                color: #dbe5f3;
-                font-family: 'Segoe UI', Arial, sans-serif;
-            }
-            #centralWidget {
-                background-color: #101826;
-            }
-            #leftPanelArea {
-                background-color: #121b2b;
-                border-right: 1px solid #223248;
-            }
-            #leftPanelContainer {
-                background-color: #121b2b;
-            }
-            #rightPanel {
-                background-color: #101826;
-            }
-            QGroupBox {
-                border: none;
-                border-radius: 0px;
-                margin-top: 0px;
-                font-weight: bold;
-                color: #f3f7fb;
-                background-color: transparent;
-            }
-            QGroupBox::title {
-                subcontrol-origin: margin;
-                left: 12px;
-                padding: 0 6px;
-                color: #8ad7ff;
-            }
-            QFrame#heroCard, QFrame#statusCard, QFrame#sideInfoCard {
-                background-color: #0d1624;
-                border: 1px solid #24384f;
-                border-radius: 14px;
-            }
-            QFrame#audioSourcePanel {
-                background-color: #101d2d;
-                border: 1px solid #2a455f;
-                border-radius: 10px;
-            }
-            QLabel#audioSourceTitle {
-                color: #edf7ff;
-                font-weight: 700;
-            }
-            QFrame#subtitleInspectorHandle {
-                background-color: #0d1624;
-                border: 1px solid #24384f;
-                border-left: none;
-                border-top-right-radius: 14px;
-                border-bottom-right-radius: 14px;
-            }
-            QPushButton#subtitleInspectorHandleBtn {
-                background-color: #162638;
-                color: #8ad7ff;
-                border: 1px solid #31506d;
-                border-right: none;
-                border-top-left-radius: 999px;
-                border-bottom-left-radius: 999px;
-                border-top-right-radius: 0px;
-                border-bottom-right-radius: 0px;
-                font-size: 20px;
-                font-weight: 900;
-                padding: 0px;
-            }
-            QPushButton#subtitleInspectorHandleBtn:hover {
-                background-color: #1d3047;
-                border-color: #4d82b5;
-            }
-            QPushButton#sidebarCollapseTab, QPushButton#inspectorCollapseTab {
-                background-color: #162638;
-                color: #8ad7ff;
-                border: 1px solid #24384f;
-                border-radius: 3px;
-                font-size: 10px;
-                font-weight: 900;
-                padding: 0px;
-                min-width: 16px;
-                max-width: 16px;
-            }
-            QPushButton#sidebarCollapseTab:hover, QPushButton#inspectorCollapseTab:hover {
-                background-color: #1d3047;
-                border-color: #4d82b5;
-            }
-            QLabel#heroTitle {
-                font-size: 20px;
-                font-weight: 700;
-                color: #f8fbff;
-            }
-            QLabel#heroBody, QLabel#statusBody, QLabel#helperLabel, QLabel#previewContextLabel {
-                color: #a9b8cb;
-                line-height: 1.35em;
-            }
-            QLabel#helperLabel[filterModified="true"] {
-                color: #8ad7ff;
-                font-weight: 700;
-            }
-            QLabel#sectionTitle {
-                font-size: 13px;
-                font-weight: 700;
-                color: #8ad7ff;
-            }
-            QLabel#timingChip {
-                background-color: #173049;
-                color: #9fe5ff;
-                border: 1px solid #356081;
-                border-radius: 999px;
-                padding: 4px 10px;
-                font-size: 11px;
-                font-weight: 700;
-            }
-            QLabel#statusHeadline {
-                font-size: 16px;
-                font-weight: 700;
-                color: #f8fbff;
-            }
-            QLabel#statusPill {
-                background-color: #1d3a52;
-                color: #9fe5ff;
-                border: 1px solid #336180;
-                border-radius: 999px;
-                padding: 4px 10px;
-                font-size: 11px;
-                font-weight: 700;
-            }
-            QLabel#subtitleSummaryBadge {
-                background-color: #142e47;
-                color: #6ee7d6;
-                border: 1px solid #2e597d;
-                border-radius: 999px;
-                padding: 2px 10px;
-                font-size: 11px;
-                font-weight: 700;
-            }
-            QLabel#ttsStatusBadge {
-                background-color: #3b2505;
-                color: #fbbf24;
-                border: 1px solid #f59e0b;
-                border-radius: 999px;
-                padding: 2px 8px;
-                font-size: 11px;
-                font-weight: 700;
-            }
-            QLabel#statusChip {
-                background-color: #152537;
-                color: #dbe5f3;
-                border: 1px solid #2e4764;
-                border-radius: 999px;
-                padding: 4px 10px;
-                font-size: 11px;
-                font-weight: 600;
-            }
-            QLabel#statusChip[state="ok"] {
-                background-color: #153528;
-                color: #c8f7df;
-                border: 1px solid #2f7a55;
-            }
-            QLabel#statusChip[state="running"] {
-                background-color: #3a2d12;
-                color: #ffe29a;
-                border: 1px solid #9b7530;
-            }
-            QLabel#statusChip[state="na"] {
-                background-color: #1c2430;
-                color: #9fb3ca;
-                border: 1px solid #3a4a5f;
-            }
-            QLabel#statusChip[state="pending"] {
-                background-color: #152537;
-                color: #dbe5f3;
-                border: 1px solid #2e4764;
-            }
-            QPushButton {
-                background-color: #213248;
-                color: #ffffff;
-                border: 1px solid #304b69;
-                border-radius: 10px;
-                padding: 8px 14px;
-                font-weight: bold;
-                font-size: 11px;
-            }
-            QPushButton:hover {
-                background-color: #2d4665;
-                border-color: #4575a8;
-            }
-            QPushButton#mainActionBtn, QToolButton#mainActionBtn {
-                background-color: #4ed0b3;
-                color: #0b1620;
-                border: none;
-                border-radius: 10px;
-                font-size: 13px;
-                font-weight: bold;
-                border-bottom: 2px solid #258971;
-                padding: 8px 14px;
-            }
-            QPushButton#mainActionBtn:hover, QToolButton#mainActionBtn:hover {
-                background-color: #66ddc2;
-            }
-            QToolButton#mainActionBtn::menu-indicator {
-                image: none;
-                width: 0px;
-            }
-            QPushButton#secondaryActionBtn {
-                background-color: #18314a;
-                color: #dff4ff;
-                border: 1px solid #4f88b4;
-                font-size: 13px;
-                font-weight: 700;
-                padding: 8px 14px;
-            }
-            QPushButton#secondaryActionBtn:hover {
-                background-color: #21405f;
-                border-color: #69a9dc;
-            }
-            QPushButton#secondaryActionBtn::menu-indicator {
-                width: 0px;
-                image: none;
-            }
-            QMenu#headerMoreMenu, QMenu#generateMenu, QMenu#generateStepMenu {
-                background-color: #0f1724;
-                color: #e6eef9;
-                border: 1px solid #30425b;
-                padding: 6px;
-            }
-            QMenu#headerMoreMenu::item, QMenu#generateMenu::item, QMenu#generateStepMenu::item {
-                background-color: transparent;
-                color: #e6eef9;
-                padding: 8px 14px;
-                border-radius: 8px;
-            }
-            QMenu#generateStepMenu::item:enabled {
-                background-color: #17324a;
-                color: #e8f7ff;
-                border: 1px solid #39749e;
-                font-weight: 700;
-            }
-            QMenu#generateStepMenu::item:disabled {
-                background-color: #111b29;
-                color: rgba(151, 169, 190, 110);
-                border: 1px solid #1d2a3a;
-                font-weight: 400;
-            }
-            QMenu#headerMoreMenu::item:selected, QMenu#generateMenu::item:selected, QMenu#generateStepMenu::item:selected {
-                background-color: #213248;
-                color: #ffffff;
-            }
-            QMenu#generateStepMenu::item:disabled:selected {
-                background-color: #111b29;
-                color: rgba(151, 169, 190, 110);
-            }
-            QMenu#headerMoreMenu::separator, QMenu#generateMenu::separator, QMenu#generateStepMenu::separator {
-                height: 1px;
-                background: #2b425c;
-                margin: 6px 8px;
-            }
-            QPushButton#workflowTabBtn {
-                background-color: #162638;
-                color: #9fb3ca;
-                border: 1px solid #2b425c;
-                border-radius: 10px;
-                padding: 5px 9px;
-                font-size: 10px;
-                font-weight: 700;
-            }
-            QPushButton#workflowTabBtn:hover {
-                background-color: #1c3047;
-                border-color: #44698f;
-            }
-            QPushButton#workflowTabBtn:checked {
-                background-color: #24425f;
-                color: #f8fbff;
-                border-color: #5fb9ff;
-            }
-            QStackedWidget#leftPanelStack {
-                background: transparent;
-            }
-            QLineEdit, QTextEdit, QComboBox, QSpinBox, QDoubleSpinBox {
-                background-color: #111927;
-                border: 1px solid #31445d;
-                border-radius: 10px;
-                color: #ffffff;
-                padding: 8px;
-            }
-            QScrollArea#segmentEditorScroll {
-                background-color: transparent;
-                border: none;
-            }
-            QWidget#segmentEditorContainer {
-                background-color: transparent;
-            }
-            QFrame#segmentInspectorCard {
-                background-color: #0d1624;
-                border: 1px solid #24384f;
-                border-radius: 0px;
-            }
-            QTextEdit#segmentInspectorEditor {
-                background-color: #111b2b;
-                border: 1px solid #35506f;
-                border-radius: 10px;
-                padding: 10px 12px;
-            }
-            QTextEdit#segmentInspectorEditor:focus {
-                border: 1px solid #5fb9ff;
-                background-color: #122033;
-            }
-            QLineEdit:focus, QTextEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {
-                border: 1px solid #8ad7ff;
-            }
-            QLineEdit:disabled, QTextEdit:disabled, QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {
-                background-color: #0d1420;
-                color: #8b9bb0;
-                border: 1px solid #243447;
-            }
-            QLineEdit::placeholder, QTextEdit {
-                selection-background-color: #325173;
-            }
-            QProgressBar {
-                border: 1px solid #2a3a50;
-                border-radius: 10px;
-                text-align: center;
-                background-color: #111927;
-                color: white;
-            }
-            QProgressBar::chunk {
-                background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #5ed5c9, stop:1 #2b9f96);
-                border-radius: 10px;
-            }
-            QLabel {
-                background: transparent;
-                color: #dbe5f3;
-                font-size: 12px;
-            }
-            QCheckBox {
-                background: transparent;
-                color: #dbe5f3;
-            }
-            QRadioButton {
-                background: transparent;
-                color: #dbe5f3;
-            }
-            QScrollArea {
-                border: none;
-                background-color: #121b2b;
-            }
-            QScrollBar:vertical {
-                border: none;
-                background: #142030;
-                width: 12px;
-                margin: 0px;
-            }
-            QScrollBar::handle:vertical {
-                background: #35506f;
-                min-height: 20px;
-                border-radius: 6px;
-            }
-            QScrollBar::handle:vertical:hover {
-                background: #416287;
-            }
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
-                height: 0px;
-            }
-            /* Fix ComboBox Dropdown colors */
-            QComboBox QAbstractItemView {
-                background-color: #111927;
-                color: #ffffff;
-                selection-background-color: #325173;
-                border: 1px solid #31445d;
-                outline: none;
-            }
-            QMessageBox {
-                background-color: #101826;
-            }
-            QMessageBox QLabel {
-                color: #e6eef9;
-                background: transparent;
-            }
-            QMessageBox QPushButton {
-                min-width: 96px;
-            }
-            QTabWidget::pane {
-                border: 1px solid #30425b;
-                border-radius: 12px;
-                background: #111927;
-                top: -1px;
-            }
-            QTabBar::tab {
-                background: #1d2c40;
-                color: #a8bad2;
-                padding: 9px 14px;
-                border: 1px solid #30425b;
-                border-bottom: none;
-                border-top-left-radius: 10px;
-                border-top-right-radius: 10px;
-                min-width: 110px;
-            }
-            QTabBar::tab:selected {
-                background: #111927;
-                color: #8ad7ff;
-            }
-        """)
+        self.setStyleSheet(EDITOR_STYLESHEET)
 
         # -----------------------------
         # State (must exist before setup_ui)
@@ -730,6 +196,8 @@ class VideoTranslatorGUI(QMainWindow):
         self.project_bridge = GUIProjectBridge(self.project_service)
         self.voice_catalog_service = VoiceCatalogService(self.workspace_root)
         self.subtitle_controller = SubtitleController(self)
+        from controllers.character_controller import CharacterController
+        self.character_controller = CharacterController(self)
         self.pipeline_controller = PipelineController(self)
         self.preview_controller = PreviewController(self)
         self.current_project_state = None
@@ -900,9 +368,7 @@ class VideoTranslatorGUI(QMainWindow):
                 "background_alpha": 0.0,
                 "animation": "Word Highlight Karaoke",
                 "bold": True,
-                "auto_keyword_highlight": True,
-                "highlight_mode": "Auto + Manual",
-                "summary": "Large subtitle with karaoke-style word timing and highlighted keywords for short-form videos.",
+                "summary": "Large subtitle with karaoke-style word timing for short-form videos.",
             },
             "youtube": {
                 "label": "YouTube",
@@ -920,8 +386,6 @@ class VideoTranslatorGUI(QMainWindow):
                 "background_alpha": 1.0,
                 "animation": "Fade In",
                 "bold": False,
-                "auto_keyword_highlight": False,
-                "highlight_mode": "Manual",
                 "summary": "Clean subtitle with a solid background box for long-form readability.",
             },
             "minimal": {
@@ -958,8 +422,6 @@ class VideoTranslatorGUI(QMainWindow):
                 "background_alpha": 0.6,
                 "animation": "Pop In",
                 "bold": True,
-                "auto_keyword_highlight": False,
-                "highlight_mode": "Auto",
                 "summary": "Your editable working preset. Manual style changes can switch here automatically.",
             },
         }
@@ -1649,6 +1111,9 @@ class VideoTranslatorGUI(QMainWindow):
         return ""
 
     def _omnivoice_quality_busy(self):
+        summary = getattr(self, "video_summary_controller", None)
+        if summary is not None and summary.recap_voice.busy:
+            return True
         workers = [getattr(self, name, None) for name in ("voice_thread", "prepare_workflow_thread", "_voice_sample_preview_thread")]
         workers.extend((getattr(self, "_segment_preview_threads", {}) or {}).values())
         if bool(getattr(self, "_pipeline_active", False)):
@@ -2349,9 +1814,10 @@ class VideoTranslatorGUI(QMainWindow):
             key=self._speaker_sort_key,
         )
 
-    @staticmethod
-    def _speaker_display_name(speaker: str, position: int) -> str:
-        """Use stable automatic labels; diarization IDs remain internal."""
+    def _speaker_display_name(self, speaker: str, position: int) -> str:
+        name = self._speaker_voice_assignments().get(speaker, {}).get("name")
+        if name:
+            return str(name)
         if 0 <= position < 26:
             return f"Speaker {chr(ord('A') + position)}"
         return f"Speaker {position + 1}"
@@ -2395,6 +1861,7 @@ class VideoTranslatorGUI(QMainWindow):
         gender: str = "any",
         engine: str = "all",
         include_voice: str = "",
+        target_language: str | None = None,
     ) -> list[tuple[str, str]]:
         """Return gender- and engine-filtered voices for a speaker row independently.
 
@@ -2407,7 +1874,8 @@ class VideoTranslatorGUI(QMainWindow):
         wanted_gender = self._normalize_gender_value(gender)
         wanted_engine = str(engine or "all").strip().lower()
         assigned = str(include_voice or "").strip()
-        target_language = self.get_target_language_code()
+        if target_language is None:
+            target_language = self.get_target_language_code()
 
         all_catalog = list(getattr(self, "voice_catalog_entries_all", []) or [])
         if not all_catalog:
@@ -2470,169 +1938,9 @@ class VideoTranslatorGUI(QMainWindow):
         return entries
 
     def refresh_detected_speakers_section(self) -> None:
-        card = getattr(self, "detected_speakers_card", None)
-        layout = getattr(self, "detected_speakers_list_layout", None)
-        if card is None or layout is None:
-            return
-        # Voice catalog initialization happens during UI construction, before
-        # a project (and therefore the segment lists) necessarily exists.
-        segments = list(
-            getattr(self, "current_translated_segments", None)
-            or getattr(self, "current_segments", None)
-            or []
-        )
-        speakers = self._detected_speaker_ids()
-        while layout.count():
-            item = layout.takeAt(0)
-            if item.widget() is not None:
-                item.widget().deleteLater()
-        card.setVisible(bool(speakers))
-        if not speakers:
-            if hasattr(self, "timeline"):
-                self.timeline.set_highlighted_speaker("")
-            return
-        assignments = self._speaker_voice_assignments()
-        for position, speaker in enumerate(speakers):
-            entry = dict(assignments.get(speaker, {}) or {})
-            display_name = self._speaker_display_name(speaker, position)
-            segment_count = sum(
-                1 for segment in segments
-                if str(segment.get("speaker", "") or "").strip() == speaker
-            )
-            row = QFrame()
-            row.setObjectName("statusCard")
-            row_layout = QVBoxLayout(row)
-            row_layout.setContentsMargins(9, 8, 9, 8)
-            row_layout.setSpacing(6)
-            header = QHBoxLayout()
-            indicator = QLabel()
-            indicator.setFixedSize(12, 12)
-            indicator.setStyleSheet(
-                f"background: {self._speaker_timeline_color_hex(speaker)}; border-radius: 6px; border: 1px solid #dcecff;"
-            )
-            header.addWidget(indicator)
-            speaker_label = QLabel(display_name)
-            speaker_label.setObjectName("speakerNameLabel")
-            speaker_label.setToolTip(t("Timeline ID: {speaker}", speaker=speaker))
-            header.addWidget(speaker_label)
-            speaker_id_label = QLabel(f"· {speaker}")
-            speaker_id_label.setObjectName("speakerIdLabel")
-            speaker_id_label.setTextFormat(Qt.PlainText)
-            speaker_id_label.setStyleSheet("color: #9fb3ca; font-size: 11px;")
-            speaker_id_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
-            header.addWidget(speaker_id_label, 1)
-            header.addWidget(QLabel(t("{count} segment(s)", count=segment_count)))
-            row_layout.addLayout(header)
-            filter_row = QHBoxLayout()
-            filter_row.setSpacing(6)
-
-            engine_box = QVBoxLayout()
-            engine_box.setSpacing(2)
-            engine_box.addWidget(QLabel(t("Engine")))
-            engine_combo = QComboBox()
-            engine_combo.addItems(["All", "Piper", "VieNeu", "OmniVoice", "CapCut", "ElevenLabs"])
-            saved_engine = str(entry.get("voice_engine_filter", "All") or "All").strip()
-            eng_map = {"all": "All", "piper": "Piper", "vieneu": "VieNeu", "capcut": "CapCut", "omnivoice": "OmniVoice", "elevenlabs": "ElevenLabs"}
-            engine_combo.setCurrentText(eng_map.get(saved_engine.lower(), "All"))
-            engine_box.addWidget(engine_combo)
-            filter_row.addLayout(engine_box, 1)
-
-            gender_box = QVBoxLayout()
-            gender_box.setSpacing(2)
-            gender_box.addWidget(QLabel(t("Voice type")))
-            gender_combo = QComboBox()
-            gender_combo.addItems(["Any", "Male", "Female"])
-            saved_gender = str(entry.get("voice_gender_filter", "Any") or "Any").strip().title()
-            gender_combo.setCurrentText(saved_gender if saved_gender in {"Any", "Male", "Female"} else "Any")
-            gender_box.addWidget(gender_combo)
-            filter_row.addLayout(gender_box, 1)
-
-            row_layout.addLayout(filter_row)
-            row_layout.addWidget(QLabel(t("Voice")))
-            voice_combo = QComboBox()
-            assigned_voice = str(entry.get("voice", "") or "")
-            row_layout.addWidget(voice_combo)
-
-            def _refresh_speaker_voice_combo(
-                *,
-                combo=voice_combo,
-                engine_filter=engine_combo,
-                gender_filter=gender_combo,
-                assigned=assigned_voice,
-            ):
-                # ``"Use default voice"`` intentionally has an empty value;
-                # do not fall back to the original assignment in that case.
-                current_assigned = (
-                    str(combo.currentData() or "")
-                    if combo.count()
-                    else str(assigned or "")
-                )
-                combo.blockSignals(True)
-                combo.clear()
-                combo.addItem("Use default voice", "")
-                for label, value in self._voice_display_entries(
-                    gender=current_source_text(gender_filter),
-                    engine=current_source_text(engine_filter),
-                    include_voice=current_assigned,
-                ):
-                    combo.addItem(label, value)
-                voice_index = combo.findData(current_assigned)
-                combo.setCurrentIndex(voice_index if voice_index >= 0 else 0)
-                combo.blockSignals(False)
-
-            _refresh_speaker_voice_combo()
-            voice_combo.currentIndexChanged.connect(
-                lambda _index, sp=speaker, combo=voice_combo: self._save_speaker_voice_assignment(
-                    sp, voice=str(combo.currentData() or "")
-                )
-            )
-            engine_combo.currentTextChanged.connect(
-                lambda value, sp=speaker, refresh=_refresh_speaker_voice_combo: (
-                    self._save_speaker_voice_assignment(sp, voice_engine_filter=value),
-                    refresh(),
-                )
-            )
-            gender_combo.currentTextChanged.connect(
-                lambda value, sp=speaker, refresh=_refresh_speaker_voice_combo: (
-                    self._save_speaker_voice_assignment(sp, voice_gender_filter=value),
-                    refresh(),
-                )
-            )
-            voice_combo.activated.connect(
-                lambda _index, sp=speaker: self.highlight_timeline_speaker(sp)
-            )
-            reassign_row = QHBoxLayout()
-            reassign_row.setContentsMargins(0, 0, 0, 0)
-            reassign_row.setSpacing(6)
-            reassign_row.addWidget(QLabel(t("Move all to")))
-            reassign_combo = QComboBox()
-            for target_position, target_speaker in enumerate(speakers):
-                if target_speaker != speaker:
-                    reassign_combo.addItem(
-                        f"{self._speaker_display_name(target_speaker, target_position)} · {target_speaker}",
-                        target_speaker,
-                    )
-            reassign_button = QPushButton(t("Apply"))
-            reassign_button.setToolTip(
-                t("Reassign every {name} subtitle segment to the selected speaker.", name=display_name)
-            )
-            has_target = reassign_combo.count() > 0
-            reassign_combo.setEnabled(has_target)
-            reassign_button.setEnabled(has_target)
-            reassign_button.clicked.connect(
-                lambda _checked=False, source=speaker, combo=reassign_combo: self.reassign_all_speaker_segments(
-                    source, str(combo.currentData() or "")
-                )
-            )
-            reassign_row.addWidget(reassign_combo, 1)
-            reassign_row.addWidget(reassign_button)
-            row_layout.addLayout(reassign_row)
-            row.mousePressEvent = lambda event, sp=speaker, original=row.mousePressEvent: (
-                self.toggle_timeline_speaker_highlight(sp), original(event)
-            )[-1]
-            layout.addWidget(row)
-            localize_widget_tree(row)
-        layout.addStretch()
+        controller = getattr(self, "character_controller", None)
+        if controller is not None:
+            controller.refresh()
 
     def highlight_timeline_speaker(self, speaker: str) -> None:
         if hasattr(self, "timeline"):
@@ -2691,6 +1999,8 @@ class VideoTranslatorGUI(QMainWindow):
         self._refresh_speaker_subtitle_colors_if_needed()
         self.refresh_detected_speakers_section()
         self.persist_current_timeline_project_data()
+        if hasattr(self, "character_controller"):
+            self.character_controller.labels_changed()
 
     def reassign_all_speaker_segments(self, source_speaker: str, target_speaker: str) -> None:
         """Move every cue from one diarized speaker to another."""
@@ -2723,6 +2033,8 @@ class VideoTranslatorGUI(QMainWindow):
             f"[Diarization] Reassigned {len(changed_indexes)} segment(s) "
             f"from {source_speaker} to {target_speaker}."
         )
+        if hasattr(self, "character_controller"):
+            self.character_controller.labels_changed()
 
     def on_voice_tier_changed(self):
         mode = self.get_output_mode_key() if hasattr(self, "output_mode_combo") else "both"
@@ -2927,217 +2239,8 @@ class VideoTranslatorGUI(QMainWindow):
     def _resource_service(self) -> ResourceDownloadService:
         return ResourceDownloadService(self.workspace_root)
 
-    def _create_vietdict_template(self, resource_id: str):
-        # Kept as a compatibility no-op for old callers.  Dictionaries are
-        # now stored in project state and are edited in Subtitle Inspector.
-        return
-        """
-
-        acronyms_path = os.path.join("", "acronyms.csv")
-        if not os.path.exists(acronyms_path):
-            with open(acronyms_path, "w", encoding="utf-8", newline="") as f:
-                w = csv.writer(f)
-                w.writerow(["acronym", "transliteration"])
-                w.writerow(["vtv", "vô tuyến truyền hình"])
-                w.writerow(["CLB", "câu lạc bộ"])
-            print(f"[VietDict] Created template: {acronyms_path}")
-
-        nonvn_path = os.path.join(dir_path, "non-vietnamese-words.csv")
-        if not os.path.exists(nonvn_path):
-            with open(nonvn_path, "w", encoding="utf-8", newline="") as f:
-                w = csv.writer(f)
-                w.writerow(["original", "transliteration"])
-                w.writerow(["iPhone", "ai phôn"])
-            print(f"[VietDict] Created template: {nonvn_path}")
-
-        os.startfile(dir_path)
-
-        """
-
-    def _vietdict_add_row(self, table):
-        from PySide6.QtWidgets import QTableWidgetItem
-        r = table.rowCount()
-        table.insertRow(r)
-        table.setItem(r, 0, QTableWidgetItem(""))
-        table.setItem(r, 1, QTableWidgetItem(""))
-        table.scrollToBottom()
-
-    def _vietdict_remove_row(self, table):
-        rows = sorted({idx.row() for idx in table.selectedIndexes()}, reverse=True)
-        for r in rows:
-            table.removeRow(r)
-
     def open_normalizer_dict_dialog(self):
-        """Edit the pronunciation dictionary stored in this project.
-
-        This is deliberately project state rather than a global CSV resource:
-        the same word may need different pronunciation in different videos.
-        The dictionary is passed to Piper only; subtitle text is untouched.
-        """
-        if not str(self.video_path_edit.text().strip() if hasattr(self, "video_path_edit") else ""):
-            QMessageBox.information(self, t("Normalizer Dictionary"), t("Open a project before editing its pronunciation dictionary."))
-            return
-        state = self.ensure_current_project()
-        if state is None:
-            QMessageBox.information(self, t("Normalizer Dictionary"), t("Open a project before editing its pronunciation dictionary."))
-            return
-        if not self._translation_phase_complete():
-            QMessageBox.information(self, t("Normalizer Dictionary"), t("Complete the Translation phase before editing the project dictionary."))
-            return
-
-        DICT_DEFS = [
-            {"label": "Acronyms", "key": "acronyms", "col_a": "acronym", "col_b": "transliteration"},
-            {"label": "Non-Vietnamese Words", "key": "non_vietnamese_words", "col_a": "original", "col_b": "transliteration"},
-        ]
-
-        dialog = QDialog(self)
-        if hasattr(self, "light_window_icon") and self.light_window_icon and not self.light_window_icon.isNull():
-            dialog.setWindowIcon(self.light_window_icon)
-        dialog.setWindowTitle(t("Normalizer Dictionary"))
-        dialog.setModal(True)
-        dialog.resize(700, 520)
-        dialog.setStyleSheet("""
-            QDialog { background-color: #0f1724; }
-            QLabel { color: #d7e3f4; background-color: transparent; }
-            QTableWidget { background-color: #132033; color: #d7e3f4; gridline-color: #2f4868;
-                border: 1px solid #2f4868; border-radius: 8px; font-size: 13px; }
-            QTableWidget::item:selected { background-color: #29405d; color: #f8fbff; }
-            QHeaderView::section { background-color: #1a2c44; color: #8ad7ff; border: none;
-                padding: 6px 8px; font-weight: 700; font-size: 12px; }
-            QPushButton { background-color: #22344d; color: #f8fbff; border: 1px solid #34506f;
-                border-radius: 8px; padding: 6px 16px; font-weight: 600; }
-            QPushButton:hover { background-color: #29405d; }
-            QPushButton#dangerBtn { background-color: #5a1a1a; border-color: #8b2a2a; }
-            QPushButton#dangerBtn:hover { background-color: #7a2828; }
-            QPushButton#primaryBtn { background-color: #1a4a5a; border-color: #2a6a8b; }
-            QPushButton#primaryBtn:hover { background-color: #1e5a6e; }
-            QTabWidget::pane { border: 1px solid #2f4868; background-color: #0f1724; border-radius: 8px; }
-            QTabBar::tab { background-color: #1a2c44; color: #9fb3ca; padding: 8px 20px; border: 1px solid #2f4868;
-                border-bottom: none; border-top-left-radius: 8px; border-top-right-radius: 8px; margin-right: 2px; }
-            QTabBar::tab:selected { background-color: #132033; color: #8ad7ff; }
-        """)
-
-        layout = QVBoxLayout(dialog)
-        layout.setContentsMargins(16, 16, 16, 16)
-        layout.setSpacing(12)
-
-        title = QLabel("Manage Normalizer Dictionary", dialog)
-        title.setStyleSheet("color: #f8fbff; font-size: 16px; font-weight: 700;")
-        layout.addWidget(title)
-
-        project_name = str(getattr(state, "project_id", "") or "current project")
-        hint = QLabel(
-            t(
-                "Project: {project_name}\nEntries affect Piper pronunciation only; translated subtitle text is not changed.",
-                project_name=project_name,
-            ),
-            dialog,
-        )
-        hint.setStyleSheet("color: #9fb3ca; font-size: 12px;")
-        hint.setWordWrap(True)
-        layout.addWidget(hint)
-
-        from PySide6.QtWidgets import QTabWidget, QTableWidget, QTableWidgetItem, QHeaderView
-        tabs = QTabWidget(dialog)
-        layout.addWidget(tabs, 1)
-
-        tables = {}
-
-        for defn in DICT_DEFS:
-            tab = QWidget(dialog)
-            tab_layout = QVBoxLayout(tab)
-            tab_layout.setContentsMargins(8, 8, 8, 8)
-            tab_layout.setSpacing(8)
-
-            table = QTableWidget(0, 2, dialog)
-            table.setHorizontalHeaderLabels([t(defn["col_a"].title()), t(defn["col_b"].title())])
-            table.horizontalHeader().setStretchLastSection(True)
-            table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Interactive)
-            table.setSelectionBehavior(QTableWidget.SelectRows)
-            table.verticalHeader().setVisible(False)
-            tab_layout.addWidget(table, 1)
-
-            btn_row = QHBoxLayout()
-            btn_row.setSpacing(8)
-            add_btn = QPushButton("+ Add Row", dialog)
-            remove_btn = QPushButton("Remove Selected", dialog)
-            remove_btn.setObjectName("dangerBtn")
-            btn_row.addWidget(add_btn)
-            btn_row.addWidget(remove_btn)
-            btn_row.addStretch()
-            tab_layout.addLayout(btn_row)
-
-            add_btn.clicked.connect(lambda _checked=False, t=table: self._vietdict_add_row(t))
-            remove_btn.clicked.connect(lambda _checked=False, t=table: self._vietdict_remove_row(t))
-
-            tables[defn["key"]] = {"table": table, "defn": defn}
-            tabs.addTab(tab, defn["label"])
-
-        bottom_row = QHBoxLayout()
-        bottom_row.setSpacing(8)
-        bottom_row.addStretch()
-
-        save_btn = QPushButton("Save All", dialog)
-        save_btn.setObjectName("primaryBtn")
-        close_btn = QPushButton("Close", dialog)
-        close_btn.clicked.connect(dialog.accept)
-        bottom_row.addWidget(save_btn)
-        bottom_row.addWidget(close_btn)
-        layout.addLayout(bottom_row)
-
-        def _load_all():
-            settings = getattr(state, "settings", {}) or {}
-            dictionary = settings.get("normalizer_dictionary", {}) or {}
-            for key, meta in tables.items():
-                rows = dictionary.get(key, []) if isinstance(dictionary, dict) else []
-                table = meta["table"]
-                table.setRowCount(0)
-                if isinstance(rows, dict):
-                    rows = [rows]
-                for row in rows if isinstance(rows, (list, tuple)) else []:
-                    if not isinstance(row, dict):
-                        continue
-                    a = str(row.get(meta["defn"]["col_a"], row.get("key", "")) or "").strip()
-                    b = str(row.get(meta["defn"]["col_b"], row.get("value", "")) or "").strip()
-                    if a or b:
-                        r = table.rowCount()
-                        table.insertRow(r)
-                        table.setItem(r, 0, QTableWidgetItem(a))
-                        table.setItem(r, 1, QTableWidgetItem(b))
-
-        def _save_all():
-            dictionary = {}
-            for key, meta in tables.items():
-                table = meta["table"]
-                rows = []
-                for r in range(table.rowCount()):
-                    a = (table.item(r, 0).text() if table.item(r, 0) else "").strip()
-                    b = (table.item(r, 1).text() if table.item(r, 1) else "").strip()
-                    if a or b:
-                        rows.append({meta["defn"]["col_a"]: a, meta["defn"]["col_b"]: b})
-                dictionary[key] = rows
-            try:
-                state.set_setting("normalizer_dictionary", dictionary)
-                self.current_project_state = state
-                self.project_service.save_project(state)
-                try:
-                    from tts_processor import reset_vietnamese_normalizer_cache
-                    reset_vietnamese_normalizer_cache()
-                except Exception as exc:
-                    self.log(f"[VietDict] Cache refresh warning: {exc}")
-                self._voiceover_force_refresh = True
-                self._pending_voice_signature = ""
-                self.log(f"[VietDict] Saved project pronunciation dictionary ({project_name}).")
-                self.refresh_ui_state()
-                QMessageBox.information(dialog, t("Normalizer Dictionary"), t("Project dictionary saved. New Preview Voice, Regenerate Voice, and TTS runs will use it immediately."))
-            except Exception as exc:
-                self.log(f"[VietDict] Save failed: {exc}")
-                QMessageBox.critical(dialog, t("Normalizer Dictionary"), f"{t('Could not save the project dictionary. No pronunciation changes were applied.')}\n\n{exc}")
-
-        save_btn.clicked.connect(_save_all)
-
-        _load_all()
-        dialog.exec()
+        show_normalizer_dict_dialog(self)
 
     def _missing_resource_entries(self, *, include_whisper: bool = False, include_voice: bool = False, include_ocr: bool = False, validate_pipeline_runtime: bool = False, voice_name: str | list[str] | set[str] | None = None) -> list[tuple[str, str]]:
         service = self._resource_service()
@@ -3816,6 +2919,9 @@ class VideoTranslatorGUI(QMainWindow):
         return choices
 
     def _preferred_preview_audio_track_mode(self) -> str:
+        state = getattr(self, "current_project_state", None)
+        if state and (state.settings.get("tts_skipped", False) or uses_original_subtitles(state)):
+            return "original"
         has_active_music = any(not bool(t.get("muted", False)) for t in self._music_audio_tracks())
         track_mutes = self._timeline_audio_track_mutes()
         if track_mutes:
@@ -3834,6 +2940,8 @@ class VideoTranslatorGUI(QMainWindow):
         return "original"
 
     def sync_preview_audio_track_to_output(self, *, apply_to_player: bool = True, force: bool = False):
+        if getattr(self, "_project_audio_switching", False) is True:
+            return
         target_mode = self._preferred_preview_audio_track_mode()
         self._preview_audio_track_mode = target_mode
 
@@ -3858,6 +2966,7 @@ class VideoTranslatorGUI(QMainWindow):
     def _apply_preview_audio_track_selection(self):
         if (
             getattr(self, "_preview_audio_track_switching", False)
+            or getattr(self, "_project_audio_switching", False) is True
             or not hasattr(self, "media_player")
             or not getattr(self, "media_player", None)
         ):
@@ -4834,9 +3943,7 @@ class VideoTranslatorGUI(QMainWindow):
             "background_radius": int(self.subtitle_background_radius_spin.value()) if hasattr(self, "subtitle_background_radius_spin") else 0,
             "bold": bool(self.subtitle_bold_cb.isChecked()),
             "speaker_colors": self._uses_speaker_subtitle_colors(),
-            "auto_keyword_highlight": bool(self.subtitle_keyword_highlight_cb.isChecked()),
             "highlight_color": current_source_text(self.subtitle_highlight_color_combo).strip(),
-            "highlight_mode": current_source_text(self.subtitle_highlight_mode_combo).strip(),
         }
 
     def _current_subtitle_style_controls_state(self) -> dict:
@@ -4858,9 +3965,7 @@ class VideoTranslatorGUI(QMainWindow):
             "background_radius": int(self.subtitle_background_radius_spin.value()) if hasattr(self, "subtitle_background_radius_spin") else 0,
             "bold": bool(self.subtitle_bold_cb.isChecked()),
             "speaker_colors": self._uses_speaker_subtitle_colors(),
-            "auto_keyword_highlight": bool(self.subtitle_keyword_highlight_cb.isChecked()),
             "highlight_color": current_source_text(self.subtitle_highlight_color_combo).strip(),
-            "highlight_mode": current_source_text(self.subtitle_highlight_mode_combo).strip(),
             "single_line": bool(getattr(self, "subtitle_single_line_cb", None) and self.subtitle_single_line_cb.isChecked()),
             "position": self.get_subtitle_position_config(),
         }
@@ -4905,16 +4010,9 @@ class VideoTranslatorGUI(QMainWindow):
             self.subtitle_speaker_colors_cb.setChecked(
                 bool(state.get("speaker_colors", self.subtitle_speaker_colors_cb.isChecked()))
             )
-        self.subtitle_keyword_highlight_cb.setChecked(
-            bool(state.get("auto_keyword_highlight", self.subtitle_keyword_highlight_cb.isChecked()))
-        )
         set_current_source_text(
             self.subtitle_highlight_color_combo,
             str(state.get("highlight_color", current_source_text(self.subtitle_highlight_color_combo))),
-        )
-        set_current_source_text(
-            self.subtitle_highlight_mode_combo,
-            str(state.get("highlight_mode", current_source_text(self.subtitle_highlight_mode_combo))),
         )
         if hasattr(self, "subtitle_single_line_cb"):
             self.subtitle_single_line_cb.setChecked(bool(state.get("single_line", self.subtitle_single_line_cb.isChecked())))
@@ -5092,14 +4190,9 @@ class VideoTranslatorGUI(QMainWindow):
         if hasattr(self, "subtitle_bg_alpha_spin"):
             self.subtitle_bg_alpha_spin.setValue(float(preset.get("background_alpha", self.subtitle_bg_alpha_spin.value())))
         self.subtitle_bold_cb.setChecked(bool(preset.get("bold", self.subtitle_bold_cb.isChecked())))
-        self.subtitle_keyword_highlight_cb.setChecked(bool(preset.get("auto_keyword_highlight", self.subtitle_keyword_highlight_cb.isChecked())))
         set_current_source_text(
             self.subtitle_highlight_color_combo,
             str(preset.get("highlight_color", current_source_text(self.subtitle_highlight_color_combo))),
-        )
-        set_current_source_text(
-            self.subtitle_highlight_mode_combo,
-            str(preset.get("highlight_mode", current_source_text(self.subtitle_highlight_mode_combo))),
         )
         self._capture_subtitle_custom_style_state()
         self.on_subtitle_preset_changed()
@@ -5235,6 +4328,7 @@ class VideoTranslatorGUI(QMainWindow):
             voice_name=voice_name,
             voice_speed=self._parse_voice_speed_value(),
             timing_sync_mode=current_source_text(self.voice_timing_sync_combo).strip(),
+            auto_extend_video=bool(getattr(self, "voice_rhythm_extend_cb", None) and self.voice_rhythm_extend_cb.isChecked()),
             background_path=background_path,
             original_volume=int(self.audio_a1_volume_slider.value()) if hasattr(self, "audio_a1_volume_slider") else 50,
             dub_volume=int(self.audio_a2_volume_slider.value()) if hasattr(self, "audio_a2_volume_slider") else 100,
@@ -5454,6 +4548,10 @@ class VideoTranslatorGUI(QMainWindow):
         project_engine = str(getattr(state, "settings", {}).get("transcription_engine", "") or "").strip().lower()
         os.environ["TRANSCRIPTION_ENGINE"] = project_engine if project_engine in {"whisper", "sensevoice", "ocr", "capcut"} else fallback_engine
         audio_handling_mode = str(getattr(state, "settings", {}).get("audio_handling_mode", "") or "").strip().lower()
+        if hasattr(self, "export_audio_quality_combo"):
+            combo = self.export_audio_quality_combo
+            with QSignalBlocker(combo):
+                combo.setCurrentIndex(combo.findData(normalize_audio_quality(state.settings.get("export_audio_quality"))))
         if audio_handling_mode and hasattr(self, "audio_handling_combo"):
             combo_index = self.audio_handling_combo.findData(audio_handling_mode)
             if combo_index >= 0:
@@ -5541,8 +4639,6 @@ class VideoTranslatorGUI(QMainWindow):
                             if not seg.get("time_warp_id") and w_id:
                                 seg["time_warp_id"] = w_id
         self.refresh_detected_speakers_section()
-        if self.current_translated_segments:
-            self.refresh_auto_keyword_highlights(force=True)
         if hasattr(self, "audio_source_edit"):
             if self.get_audio_handling_mode() == "clean" and self.last_vocals_path and os.path.exists(self.last_vocals_path):
                 self.audio_source_edit.setText(self.last_vocals_path)
@@ -6335,9 +5431,10 @@ class VideoTranslatorGUI(QMainWindow):
         self._refresh_text_layer_preview(getattr(getattr(self, "timeline", None), "_selected_layer_id", ""))
         self.apply_preview_blur_region()
         layout = getattr(self, "video_layout_controller", None)
-        if layout is not None and layout.current():
-            layout.refresh()
-            layout.diagram.update()
+        if layout is not None:
+            if layout.current():
+                layout.refresh()
+            layout.diagram.refresh()
         self.refresh_ui_state()
 
     def on_output_scale_mode_changed(self, *_args):
@@ -6351,9 +5448,10 @@ class VideoTranslatorGUI(QMainWindow):
         self._refresh_text_layer_preview(getattr(getattr(self, "timeline", None), "_selected_layer_id", ""))
         self.apply_preview_blur_region()
         layout = getattr(self, "video_layout_controller", None)
-        if layout is not None and layout.current():
-            layout.refresh()
-            layout.diagram.update()
+        if layout is not None:
+            if layout.current():
+                layout.refresh()
+            layout.diagram.refresh()
         self.refresh_ui_state()
 
     def on_preview_framing_changed(self, *_args):
@@ -6361,9 +5459,10 @@ class VideoTranslatorGUI(QMainWindow):
         self._refresh_text_layer_preview(getattr(getattr(self, "timeline", None), "_selected_layer_id", ""))
         self.apply_preview_blur_region()
         layout = getattr(self, "video_layout_controller", None)
-        if layout is not None and layout.current():
-            layout.refresh()
-            layout.diagram.update()
+        if layout is not None:
+            if layout.current():
+                layout.refresh()
+            layout.diagram.refresh()
         self.refresh_ui_state()
 
     def _capture_layer_framing(self):
@@ -6476,6 +5575,16 @@ class VideoTranslatorGUI(QMainWindow):
             for layer in track.layers
         )
 
+    def get_export_audio_quality(self):
+        combo = getattr(self, "export_audio_quality_combo", None)
+        return normalize_audio_quality(combo.currentData() if combo is not None else None)
+
+    def save_export_audio_quality(self, _index=None):
+        state = getattr(self, "current_project_state", None)
+        if state is not None:
+            state.set_setting("export_audio_quality", self.get_export_audio_quality())
+            self.project_service.save_project(state)
+
     def get_audio_handling_mode(self):
         if not hasattr(self, "audio_handling_combo"):
             return "fast"
@@ -6492,37 +5601,22 @@ class VideoTranslatorGUI(QMainWindow):
             and self.speaker_diarization_cb.isChecked()
         )
 
-    def get_speaker_diarization_num_speakers(self) -> int:
-        combo = getattr(self, "speaker_diarization_speakers_combo", None)
-        if combo is None:
-            return -1
-        try:
-            value = int(combo.currentData())
-            return value if value >= 2 else -1
-        except (TypeError, ValueError):
-            return -1
-
     def update_speaker_diarization_availability(self) -> None:
         checkbox = getattr(self, "speaker_diarization_cb", None)
         hint = getattr(self, "speaker_diarization_hint_label", None)
         card = getattr(self, "speaker_diarization_card", None)
-        speakers_combo = getattr(self, "speaker_diarization_speakers_combo", None)
         if checkbox is None:
             return
         engine = self.get_transcription_engine()
         available = engine != "ocr"
-        if not available:
-            checkbox.setChecked(False)
         checkbox.setEnabled(available)
         checkbox.setVisible(available)
         if card is not None:
             card.setVisible(available)
-        if speakers_combo is not None:
-            speakers_combo.setEnabled(available)
         if hint is not None:
             hint.setVisible(available)
         checkbox.setToolTip(
-            t("Detect speakers offline with Sherpa-ONNX and color TS1 segments.")
+            t("Automatically detect speakers offline with Nemotron-3. Available for audio transcription only.")
             if available else t("Speaker diarization is unavailable when Video (OCR) is selected.")
         )
 
@@ -6604,6 +5698,10 @@ class VideoTranslatorGUI(QMainWindow):
         # Filter thumbnail preview should only stay active while the Filter page is open.
         if int(index) != 4 and getattr(self, "_filter_thumbnail_visible", False):
             self.hide_filter_thumbnail_preview()
+        self.video_summary_controller.schedule_refresh()
+        tab = self.workflow_tab_buttons.get('layout')
+        if tab is not None and tab.isChecked():
+            self.video_layout_controller.diagram.refresh()
 
     def _workflow_dependency_state(self) -> dict:
         video_path = self.video_path_edit.text().strip() if hasattr(self, "video_path_edit") else ""
@@ -6611,17 +5709,19 @@ class VideoTranslatorGUI(QMainWindow):
         return {
             "media": {"enabled": True, "reason": ""},
             "language": {"enabled": has_video, "reason": "Select a video first to transcribe and translate."},
+            "characters": {"enabled": has_video, "reason": "Select a video first to analyze characters."},
             "voice": {"enabled": has_video, "reason": "Select a video first to configure voice and audio."},
             "style": {"enabled": has_video, "reason": "Select a video first to style subtitle output."},
             "filter": {"enabled": has_video, "reason": "Select a video first to preview and apply filters."},
             "advanced": {"enabled": True, "reason": ""},
             "layout": {"enabled": has_video, "reason": "Select a video first to style subtitle output."},
+            "summary": {"enabled": has_video, "reason": ""},
         }
 
     def update_workflow_availability(self):
         states = self._workflow_dependency_state()
         current_index = int(self.left_panel_stack.currentIndex()) if hasattr(self, "left_panel_stack") else 0
-        page_order = ["media", "audio", "language", "voice", "style", "advanced", "layout"]
+        page_order = ["media", "audio", "language", "characters", "voice", "style", "layout", "summary", "advanced"]
 
         for page_key, state in states.items():
             container = getattr(self, "workflow_page_containers", {}).get(page_key) if hasattr(self, "workflow_page_containers") else None
@@ -6985,14 +6085,16 @@ class VideoTranslatorGUI(QMainWindow):
         # intentionally skipped. Only a completed translation artifact/step
         # unlocks the next Step-by-Step action.
         translation_status = str(steps.get("translate_raw", "")).lower()
+        original_subtitles = uses_original_subtitles(state)
         # A retained translation artifact is useful for legacy projects, but
         # it must not make the phase look completed while a new translation
         # is running or after the user stopped it.
         translated = (
-            False if translation_status in {"running", "failed"}
+            False if original_subtitles or translation_status in {"running", "failed"}
             else translation_status == "done" or bool(artifacts.get("translation_final"))
         )
         tts_skipped = bool(state and state.settings.get("tts_skipped", False))
+        is_recap = bool(state and state.settings.get("recap_project", False))
         is_subtitles_only = hasattr(self, "get_output_mode_key") and self.get_output_mode_key() == "subtitle"
         is_tts_skip = tts_skipped or is_subtitles_only
         voice = not is_tts_skip and bool(
@@ -7024,11 +6126,24 @@ class VideoTranslatorGUI(QMainWindow):
             is_running = running == running_step or (key == "transcript" and running == "prepare")
             if is_running:
                 text, color = t("Processing…"), "#f6c453"
+            elif is_recap and key == "tts" and not voice:
+                text, color = t("Included in recap video"), "#6ee7d6"
+            elif (
+                (is_recap and key == "transcript" and not complete and steps.get("transcribe") == "skipped")
+                or (key == "translate" and original_subtitles)
+                or (key == "tts" and (tts_skipped or (original_subtitles and transcript)))
+            ):
+                text, color = t("Skipped"), "#8394aa"
+            elif key == "export" and has_video and not exported and (
+                is_recap or (original_subtitles and transcript) or (tts_skipped and translated)
+            ):
+                text, color = t("Ready to export"), "#6ee7d6"
             elif complete:
                 color = "#6ee7d6"
                 if key == "transcript":
-                    engine_name = self._completed_transcript_engine_label()
-                    text = t("{engine} Completed", engine=engine_name)
+                    text = t("✓ Completed") if is_recap else t(
+                        "{engine} Completed", engine=self._completed_transcript_engine_label()
+                    )
                 elif key == "translate":
                     provider_name = self._completed_translation_provider_label() or "Google Translate"
                     text = t("{provider} Completed", provider=provider_name)
@@ -7060,6 +6175,8 @@ class VideoTranslatorGUI(QMainWindow):
             self._generate_translate_action.setText(t("Re-translate") if translated else t("Auto Translate"))
         if hasattr(self, "_generate_import_translated_srt_action"):
             self._generate_import_translated_srt_action.setEnabled(transcript and not self._pipeline_active)
+        if hasattr(self, "_generate_use_original_subtitles_action"):
+            self._generate_use_original_subtitles_action.setEnabled(transcript and not self._pipeline_active)
         if hasattr(self, "_generate_tts_action"):
             self._generate_tts_action.setEnabled(
                 # TTS is intentionally repeatable: subtitle/voice edits may
@@ -7068,7 +6185,9 @@ class VideoTranslatorGUI(QMainWindow):
                 and self.get_output_mode_key() in ("voice", "both")
             )
         if hasattr(self, "_generate_tts_skip_action"):
-            self._generate_tts_skip_action.setEnabled(translated and not self._pipeline_active)
+            self._generate_tts_skip_action.setEnabled(
+                (translated or (original_subtitles and transcript)) and not tts_skipped and not self._pipeline_active
+            )
 
     def update_preview_context_label(self, has_subtitles: bool, has_voice_audio: bool):
         subtitle_source = "Vietnamese review track" if self.current_translated_segments else ("original subtitle track" if self.current_segments else "no subtitle track yet")
@@ -7289,9 +6408,7 @@ class VideoTranslatorGUI(QMainWindow):
             position_ms = int(self.media_player.position() or 0)
         style = dict(animation=current_source_text(self.subtitle_animation_combo),
             animation_duration=float(self.subtitle_animation_time_spin.value()),
-            highlight_mode=current_source_text(self.subtitle_highlight_mode_combo),
-            highlight_color=self._highlight_color_hex() or "#FFD400",
-            auto_keyword_highlight=self.subtitle_keyword_highlight_cb.isChecked())
+            highlight_color=self._highlight_color_hex() or "#FFD400")
         self.video_view.subtitle_item.set_effects(**preview_effects(segment, style, position_ms))
 
     def on_single_line_toggled(self, checked: bool):
@@ -7388,9 +6505,6 @@ class VideoTranslatorGUI(QMainWindow):
             "background_box": bool(self.subtitle_background_cb.isChecked()),
             "bold": bool(self.subtitle_bold_cb.isChecked()),
             "preset_key": self.get_selected_subtitle_preset(),
-            "auto_keyword_highlight": bool(self.subtitle_keyword_highlight_cb.isChecked())
-            and current_source_text(self.subtitle_highlight_mode_combo).strip() in ("Auto", "Auto + Manual")
-            and not any(seg.get("auto_highlights") for seg in (style_segments or [])),
             "manual_highlights": self._build_render_highlight_lists(style_segments or []),
             "word_timings": [list(seg.get("words", [])) for seg in (style_segments or [])],
             "blur_region": (
@@ -7403,28 +6517,17 @@ class VideoTranslatorGUI(QMainWindow):
         }
 
     def _build_render_highlight_lists(self, style_segments):
-        mode = current_source_text(self.subtitle_highlight_mode_combo).strip() if hasattr(self, "subtitle_highlight_mode_combo") else "Auto"
-        include_auto = mode in ("Auto", "Auto + Manual")
-        include_manual = mode in ("Manual", "Auto + Manual")
         rows = []
-        for seg in style_segments or []:
-            merged = []
+        for segment in style_segments or []:
+            phrases = []
             seen = set()
-            if include_auto:
-                for phrase in seg.get("auto_highlights", []) or []:
-                    normalized = self._normalize_manual_highlight(phrase)
-                    key = normalized.lower()
-                    if normalized and key not in seen:
-                        seen.add(key)
-                        merged.append(normalized)
-            if include_manual:
-                for phrase in seg.get("manual_highlights", []) or []:
-                    normalized = self._normalize_manual_highlight(phrase)
-                    key = normalized.lower()
-                    if normalized and key not in seen:
-                        seen.add(key)
-                        merged.append(normalized)
-            rows.append(merged)
+            for phrase in segment.get("manual_highlights", []) or []:
+                normalized = self._normalize_manual_highlight(phrase)
+                key = normalized.lower()
+                if normalized and key not in seen:
+                    seen.add(key)
+                    phrases.append(normalized)
+            rows.append(phrases)
         return rows
 
     def on_subtitle_preset_changed(self):
@@ -7450,13 +6553,9 @@ class VideoTranslatorGUI(QMainWindow):
                 if hasattr(self, "subtitle_bg_alpha_spin"):
                     self.subtitle_bg_alpha_spin.setValue(float(preset.get("background_alpha", self.subtitle_bg_alpha_spin.value())))
                 self.subtitle_bold_cb.setChecked(bool(preset.get("bold", False)))
-                if hasattr(self, "subtitle_keyword_highlight_cb"):
-                    self.subtitle_keyword_highlight_cb.setChecked(bool(preset.get("auto_keyword_highlight", False)))
                 if hasattr(self, "subtitle_highlight_color_combo"):
                     color_name = "Yellow" if preset.get("highlight_color", "").upper() == "#FFD400" else "Cyan"
                     set_current_source_text(self.subtitle_highlight_color_combo, color_name)
-                if hasattr(self, "subtitle_highlight_mode_combo"):
-                    set_current_source_text(self.subtitle_highlight_mode_combo, str(preset.get("highlight_mode", "Auto")))
         finally:
             self._subtitle_preset_apply_in_progress = False
         if hasattr(self, "style_library_card"):
@@ -7681,54 +6780,6 @@ class VideoTranslatorGUI(QMainWindow):
 
     def _normalize_manual_highlight(self, text: str) -> str:
         return re.sub(r"\s+", " ", (text or "").replace("\u2029", " ").replace("\n", " ")).strip()
-
-    def refresh_auto_keyword_highlights(self, force: bool = False):
-        if not getattr(self, "current_translated_segments", None):
-            return
-        if not getattr(self, "subtitle_keyword_highlight_cb", None) or not self.subtitle_keyword_highlight_cb.isChecked():
-            return
-        if not hasattr(self, "subtitle_highlight_mode_combo") or current_source_text(self.subtitle_highlight_mode_combo).strip() not in ("Auto", "Auto + Manual"):
-            return
-
-        pending_indexes = []
-        pending_texts = []
-        for idx, segment in enumerate(self.current_translated_segments or []):
-            text = ' '.join(str(segment.get("text") or "").replace("\n", " ").split()).strip()
-            if not text:
-                segment["auto_highlights"] = []
-                continue
-            cached_key = segment.get("_auto_highlights_source_text", "")
-            if not force and cached_key == text and isinstance(segment.get("auto_highlights"), list):
-                continue
-            pending_indexes.append(idx)
-            pending_texts.append(text)
-
-        if not pending_texts:
-            return
-
-        self.log(f"[Auto Highlight] Generating highlight phrases for {len(pending_texts)} subtitle lines...")
-        resolved_batches = [
-            [candidate.text for candidate in auto_select_matches(text, max_keywords=2)]
-            for text in pending_texts
-        ]
-
-        for idx, phrases in zip(pending_indexes, resolved_batches):
-            segment = self.current_translated_segments[idx]
-            text = ' '.join(str(segment.get("text") or "").replace("\n", " ").split()).strip()
-            cleaned = []
-            seen = set()
-            lowered = text.lower()
-            for phrase in phrases or []:
-                normalized = self._normalize_manual_highlight(phrase)
-                key = normalized.lower()
-                if not normalized or key in seen or key not in lowered:
-                    continue
-                seen.add(key)
-                cleaned.append(normalized)
-            segment["auto_highlights"] = cleaned
-            segment["_auto_highlights_source_text"] = text
-
-        self.current_translated_segment_models = self._dict_segments_to_models(self.current_translated_segments, translated=True)
 
     def _reconcile_manual_highlights(self, segment: dict):
         text = str(segment.get("text", ""))
@@ -11359,6 +10410,7 @@ class VideoTranslatorGUI(QMainWindow):
         engine_combo.addItem("CapCut API (Beta)", "capcut")
         engine_combo.addItem("Video (OCR)", "ocr")
         current_engine = self.get_transcription_engine()
+        watch_capcut_selection(engine_combo)
         engine_index = engine_combo.findData(current_engine)
         engine_combo.setCurrentIndex(engine_index if engine_index >= 0 else 0)
         layout.addWidget(engine_label)
@@ -12460,6 +11512,8 @@ class VideoTranslatorGUI(QMainWindow):
     def _translation_phase_complete(self) -> bool:
         """Return whether translated subtitle data is a completed artifact."""
         state = getattr(self, "current_project_state", None)
+        if uses_original_subtitles(state):
+            return False
         steps = getattr(state, "steps", {}) or {}
         status = str(steps.get("translate_raw", "") or "").strip().lower()
         if status in {"running", "failed", "cancelled", "pending"}:
@@ -13029,9 +12083,9 @@ class VideoTranslatorGUI(QMainWindow):
         return ""
 
     def _resolve_segment_wav_path(self, seg: dict, idx: int, tts_dir: str = "") -> str:
-        w = seg.get("_wav_path", "")
-        if w and not w.endswith("_base.wav") and os.path.exists(w):
-            return w
+        if "_wav_path" in seg:
+            path = seg["_wav_path"]
+            return path if path and os.path.isfile(path) else ""
 
         if not tts_dir:
             tts_dir = self._resolve_tts_temp_dir()
@@ -13074,6 +12128,8 @@ class VideoTranslatorGUI(QMainWindow):
         return ""
 
     def _get_segment_audio_end(self, seg: dict, idx: int) -> float:
+        if current_source_text(getattr(self, "voice_timing_sync_combo", None)).strip().lower() in {"timeline", "timeline priority"}:
+            return float(seg.get("end", 0.0) or 0.0)
         raw = seg.get("_audio_end")
         if raw is not None:
             try:
@@ -13126,8 +12182,18 @@ class VideoTranslatorGUI(QMainWindow):
         voice_track = os.path.join(tts_dir, "voice_vi.wav")
 
         tts_wav_paths = []
+        track_segments = []
+        previous_group = None
         for idx, seg in enumerate(segments):
             w = self._resolve_segment_wav_path(seg, idx, tts_dir=tts_dir)
+            group = seg.get("tts_group_id")
+            if group and group == previous_group:
+                track_segments[-1]["end"] = seg["end"]
+                if not tts_wav_paths[-1]:
+                    tts_wav_paths[-1] = w
+                continue
+            previous_group = group
+            track_segments.append(dict(seg))
             tts_wav_paths.append(w)
 
         if not any(tts_wav_paths):
@@ -13142,7 +12208,7 @@ class VideoTranslatorGUI(QMainWindow):
         from app.audio_mixer import build_voice_track_from_srt_segments
         try:
             build_voice_track_from_srt_segments(
-                segments=segments,
+                segments=track_segments,
                 tts_wav_paths=tts_wav_paths,
                 output_wav_path=voice_track,
                 gain_db=0.0,
@@ -13151,7 +12217,7 @@ class VideoTranslatorGUI(QMainWindow):
             import time
             alt_voice_track = os.path.join(tts_dir, f"voice_vi_{int(time.time() * 1000)}.wav")
             build_voice_track_from_srt_segments(
-                segments=segments,
+                segments=track_segments,
                 tts_wav_paths=tts_wav_paths,
                 output_wav_path=alt_voice_track,
                 gain_db=0.0,
@@ -15517,7 +14583,7 @@ class VideoTranslatorGUI(QMainWindow):
             background_width=style.get("background_width", "fit_text"), background_shape=style.get("background_shape", "rectangle"),
             background_padding=style.get("background_padding", 6), background_radius=style.get("background_radius", 0),
             bold=style.get("bold", False), preset_key=style.get("preset_key", ""),
-            auto_keyword_highlight=style.get("auto_keyword_highlight", False), animation_duration=style.get("animation_duration", 0.22),
+            animation_duration=style.get("animation_duration", 0.22),
             manual_highlights=style.get("manual_highlights", []), word_timings=style.get("word_timings", []),
             speaker_colors=style.get("speaker_colors", []), custom_position_enabled=style.get("custom_position_enabled", False),
             custom_position_x=style.get("custom_position_x", 50), custom_position_y=style.get("custom_position_y", 86),
@@ -15703,7 +14769,6 @@ class VideoTranslatorGUI(QMainWindow):
             background_radius=subtitle_style.get("background_radius", 0),
             bold=subtitle_style.get("bold", False),
             preset_key=subtitle_style.get("preset_key", ""),
-            auto_keyword_highlight=subtitle_style.get("auto_keyword_highlight", False),
             animation_duration=subtitle_style.get("animation_duration", 0.22),
             manual_highlights=subtitle_style.get("manual_highlights", []),
             word_timings=subtitle_style.get("word_timings", []),
@@ -16053,8 +15118,21 @@ class VideoTranslatorGUI(QMainWindow):
             pass
         self.update_playback_subtitle_highlight(position)
 
+    def refresh_saved_dialogue_context_button(self):
+        button = getattr(self, "view_dialogue_context_btn", None)
+        if button is not None:
+            state = getattr(self, "current_project_state", None)
+            path = ProjectService.dialogue_context_path(getattr(state, "project_root", ""))
+            button.setVisible(os.path.isfile(path))
+        controller = getattr(self, "character_controller", None)
+        if controller is not None:
+            controller.refresh()
+
     def refresh_ui_state(self):
         """Basic enable/disable rules to guide user flow."""
+        summary = getattr(self, "video_summary_controller", None)
+        if summary is not None:
+            summary.schedule_refresh()
         # Legacy Audio Source controls are kept only for compatibility with
         # older project/settings data.  Re-assert their hidden state on every
         # UI refresh so playback, project loading, or mode changes cannot
@@ -16080,6 +15158,8 @@ class VideoTranslatorGUI(QMainWindow):
             has_subtitle_track
             or (mode == "voice" and has_voice_audio)
             or has_overlays
+            or (uses_original_subtitles(self.current_project_state) and bool(self.current_segments))
+            or bool(self.current_project_state and self.current_project_state.settings.get("recap_project"))
         )
 
         self.extract_btn.setEnabled(v_ok)
@@ -16087,6 +15167,8 @@ class VideoTranslatorGUI(QMainWindow):
 
         self.transcribe_btn.setEnabled(a_ok)
         self.translate_btn.setEnabled(bool(self.transcript_text.toPlainText().strip()))
+        if hasattr(self, "character_controller"):
+            self.refresh_saved_dialogue_context_button()
         self.apply_translated_btn.setEnabled(translation_ready and has_translated_text)
         if hasattr(self, "rewrite_translation_btn"):
             self.rewrite_translation_btn.setVisible(translation_ready)
@@ -16339,7 +15421,9 @@ class VideoTranslatorGUI(QMainWindow):
             translate_action.triggered.connect(lambda: self.run_pipeline_to_stage("translate"))
             import_translation_action = QAction(t("Import Translated File…"), translate_menu)
             import_translation_action.triggered.connect(self.import_translated_srt)
-            translate_menu.addActions([translate_action, import_translation_action])
+            use_original_subtitles_action = QAction(t("Use original subtitles"), translate_menu)
+            use_original_subtitles_action.triggered.connect(self.use_original_subtitles)
+            translate_menu.addActions([translate_action, import_translation_action, use_original_subtitles_action])
             tts_menu = step_menu.addMenu(t("Generate Voice / TTS"))
             tts_menu.setObjectName("generateStepMenu")
             tts_menu.setMinimumWidth(220)
@@ -16353,7 +15437,7 @@ class VideoTranslatorGUI(QMainWindow):
             full_menu.setObjectName("generateStepMenu")
             full_menu.setMinimumWidth(220)
             full_action = QAction(t("Run full pipeline"), full_menu)
-            full_action.triggered.connect(self.run_all_pipeline)
+            full_action.triggered.connect(self.choose_pipeline_steps)
             full_menu.addAction(full_action)
             btn.setMenu(menu)
             btn.setPopupMode(QToolButton.InstantPopup)
@@ -16362,6 +15446,7 @@ class VideoTranslatorGUI(QMainWindow):
             self._generate_import_original_srt_action = import_transcript_action
             self._generate_translate_action = translate_action
             self._generate_import_translated_srt_action = import_translation_action
+            self._generate_use_original_subtitles_action = use_original_subtitles_action
             self._generate_tts_action = tts_action
             self._generate_tts_skip_action = tts_skip_action
         self.update_workflow_stage_badges()
@@ -16532,8 +15617,8 @@ class VideoTranslatorGUI(QMainWindow):
     def on_transcription_finished(self, segments, error=""):
         self.subtitle_controller.on_transcription_finished(segments, error)
 
-    def run_translation(self, show_prompt_dialog: bool = True):
-        self.subtitle_controller.run_translation(show_prompt_dialog=show_prompt_dialog)
+    def run_translation(self, show_prompt_dialog: bool = True, *, on_success=None):
+        self.subtitle_controller.run_translation(show_prompt_dialog=show_prompt_dialog, on_success=on_success)
 
     def on_translation_finished(self, translated_srt, error, fallback_notice=""):
         self.subtitle_controller.on_translation_finished(translated_srt, error, fallback_notice)
@@ -16646,1654 +15731,16 @@ class VideoTranslatorGUI(QMainWindow):
         return os.path.join(self.workspace_root, "models", "ggml-medium.bin")
 
     def open_model_settings_dialog(self):
-        dialog = QDialog(self)
-        if hasattr(self, "light_window_icon") and self.light_window_icon and not self.light_window_icon.isNull():
-            dialog.setWindowIcon(self.light_window_icon)
-        dialog.setWindowTitle(t("Settings"))
-        dialog.setModal(True)
-        dialog.setMinimumWidth(600)
-        dialog.setMinimumHeight(460)
-        dialog.resize(650, 560)
-        dialog.setStyleSheet(
-            """
-            QDialog {
-                background-color: #0f1724;
-            }
-            QLabel {
-                color: #d7e3f4;
-                background: transparent;
-            }
-            QLabel#statusHeadline {
-                color: #f8fbff;
-                font-size: 16px;
-                font-weight: 700;
-            }
-            QLabel#helperLabel {
-                color: #9fb3ca;
-                font-size: 12px;
-            }
-            QComboBox, QLineEdit, QSpinBox, QDoubleSpinBox {
-                background-color: #132033;
-                color: #f8fbff;
-                border: 1px solid #2f4868;
-                border-radius: 10px;
-                padding: 8px 10px;
-                min-height: 18px;
-            }
-            QComboBox::drop-down {
-                border: none;
-                width: 28px;
-            }
-            QComboBox QAbstractItemView {
-                background-color: #132033;
-                color: #f8fbff;
-                border: 1px solid #2f4868;
-                selection-background-color: #24486c;
-                selection-color: #ffffff;
-            }
-            QPushButton {
-                background-color: #22344d;
-                color: #f8fbff;
-                border: 1px solid #34506f;
-                border-radius: 10px;
-                padding: 8px 16px;
-                font-weight: 600;
-                min-width: 84px;
-            }
-            QPushButton:hover {
-                background-color: #29405d;
-            }
-            QPushButton:pressed {
-                background-color: #1d2d42;
-            }
-            """
-        )
-        main_dialog_layout = QVBoxLayout(dialog)
-        main_dialog_layout.setContentsMargins(14, 16, 14, 12)
-        main_dialog_layout.setSpacing(10)
-
-        tabs = QTabWidget(dialog)
-        tabs.setStyleSheet(
-            """
-            QTabWidget::pane {
-                border: 1px solid #2f4868;
-                background-color: #0f1724;
-                border-radius: 8px;
-            }
-            QTabBar::tab {
-                background-color: #1a2c44;
-                color: #9fb3ca;
-                padding: 8px 18px;
-                border: 1px solid #2f4868;
-                border-bottom: none;
-                border-top-left-radius: 8px;
-                border-top-right-radius: 8px;
-                margin-right: 3px;
-                font-weight: 500;
-            }
-            QTabBar::tab:selected {
-                background-color: #132033;
-                color: #8ad7ff;
-                font-weight: 600;
-            }
-            QTabBar::tab:hover:!selected {
-                background-color: #223755;
-                color: #e0edff;
-            }
-            """
-        )
-        main_dialog_layout.addWidget(tabs, 1)
-
-        def _make_tab_scroll_widget():
-            scroll = QScrollArea(tabs)
-            scroll.setWidgetResizable(True)
-            scroll.setFrameShape(QFrame.NoFrame)
-            scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-            scroll.setStyleSheet(
-                "QScrollArea { background: transparent; border: none; }"
-                "QScrollBar:vertical { background: #0b1220; width: 8px; border-radius: 4px; }"
-                "QScrollBar::handle:vertical { background: #2f4868; border-radius: 4px; min-height: 20px; }"
-                "QScrollBar::handle:vertical:hover { background: #456894; }"
-                "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }"
-            )
-            content = QWidget(scroll)
-            content.setStyleSheet("background: transparent;")
-            tab_layout = QVBoxLayout(content)
-            tab_layout.setContentsMargins(12, 12, 12, 12)
-            tab_layout.setSpacing(12)
-            scroll.setWidget(content)
-            return scroll, content, tab_layout
-
-        def adjust_dialog_size():
-            pass
-
-        def _toggle_visible(widget, visible):
-            widget.setVisible(visible)
-
-        remote_mode = is_remote_profile()
-
-        # =========================================================================
-        # Tab 1: Transcription (Audio source, Whisper, OCR, CapCut STT)
-        # =========================================================================
-        trans_scroll, trans_content, trans_layout = _make_tab_scroll_widget()
-
-        engine_title = QLabel(t("Audio source"), trans_content)
-        engine_title.setObjectName("statusHeadline")
-        trans_layout.addWidget(engine_title)
-
-        engine_combo = QComboBox(trans_content)
-        engine_combo.setObjectName("transcription_engine_combo")
-        engine_combo.addItem("Audio (SenseVoice) - Speed", "sensevoice")
-        engine_combo.addItem("Audio (Whisper) - Quality", "whisper")
-        engine_combo.addItem("CapCut API (Beta)", "capcut")
-        engine_combo.addItem("Video (OCR)", "ocr")
-        source_language = self.get_source_language_code() if hasattr(self, "get_source_language_code") else "auto"
-        if source_language not in SENSEVOICE_LANGUAGES:
-            engine_combo.removeItem(engine_combo.findData("sensevoice"))
-        current_engine = self.get_transcription_engine()
-        idx = engine_combo.findData(current_engine)
-        if idx >= 0:
-            engine_combo.setCurrentIndex(idx)
-        trans_layout.addWidget(engine_combo)
-
-        # Whisper Section
-        is_whisper = current_engine == "whisper"
-        whisper_title = QLabel(t("Whisper model"), trans_content)
-        whisper_title.setObjectName("statusHeadline")
-        whisper_title.setVisible(is_whisper)
-        trans_layout.addWidget(whisper_title)
-
-        whisper_combo = QComboBox(trans_content)
-        whisper_combo.addItem("Base (~1GB VRAM)", "base")
-        whisper_combo.addItem(t("Small - Fast (~2GB VRAM)"), "small")
-        if os.environ.get("CAPCAP_DEVICE", "cuda").strip().lower() == "cuda":
-            whisper_combo.addItem(t("Medium - Balanced (~5GB VRAM)"), "medium")
-            whisper_combo.addItem(t("Turbo - High quality + Fast (~6GB VRAM)"), "turbo")
-            whisper_combo.addItem(t("Large-v3 - Best quality (~10GB VRAM)"), "large-v3")
-        current_whisper = str(getattr(self, "selected_whisper_model_name", "auto") or "auto").strip().lower()
-        if current_whisper == "auto":
-            current_whisper = self.get_whisper_model_name()
-        whisper_index = whisper_combo.findData(current_whisper)
-        whisper_combo.setCurrentIndex(whisper_index if whisper_index >= 0 else 0)
-        whisper_combo.setVisible(is_whisper)
-        trans_layout.addWidget(whisper_combo)
-
-        # Whisper ASR cleanup options
-        asr_filter_options = get_asr_filter_settings(self.settings)
-        asr_filter_widget = QWidget(trans_content)
-        asr_filter_widget.setObjectName("asrFilterSettings")
-        asr_filter_layout = QVBoxLayout(asr_filter_widget)
-        asr_filter_layout.setContentsMargins(0, 0, 0, 0)
-        asr_filter_layout.setSpacing(6)
-
-        dedup_enabled_cb = QCheckBox(t("Reduce repeated phrases"), asr_filter_widget)
-        dedup_enabled_cb.setObjectName("asrDedupEnabledCheckBox")
-        dedup_enabled_cb.setChecked(asr_filter_options["dedup_enabled"])
-        asr_filter_layout.addWidget(dedup_enabled_cb)
-
-        asr_advanced_widget = QWidget(asr_filter_widget)
-        asr_advanced_widget.setObjectName("asrFilterAdvancedSettings")
-        asr_advanced_layout = QVBoxLayout(asr_advanced_widget)
-        asr_advanced_layout.setContentsMargins(12, 0, 0, 0)
-        asr_advanced_layout.setSpacing(6)
-        asr_advanced_hint = QLabel(
-            t("You can keep the defaults if you are unsure: 82% similarity and 3 seconds of silence."),
-            asr_advanced_widget,
-        )
-        asr_advanced_hint.setObjectName("asrFilterAdvancedHint")
-        asr_advanced_hint.setStyleSheet("color: #9fb3ca; font-size: 12px;")
-        asr_advanced_hint.setWordWrap(True)
-        asr_advanced_layout.addWidget(asr_advanced_hint)
-
-        dedup_threshold_row = QHBoxLayout()
-        dedup_threshold_label = QLabel(t("Minimum text similarity:"), asr_advanced_widget)
-        dedup_threshold_label.setObjectName("asrDedupThresholdLabel")
-        dedup_threshold_spin = QSpinBox(asr_advanced_widget)
-        dedup_threshold_spin.setObjectName("asrDedupThresholdSpinBox")
-        dedup_threshold_spin.setRange(50, 100)
-        dedup_threshold_spin.setSuffix("%")
-        dedup_threshold_spin.setValue(round(asr_filter_options["dedup_similarity"] * 100))
-        dedup_threshold_row.addWidget(dedup_threshold_label, 1)
-        dedup_threshold_row.addWidget(dedup_threshold_spin)
-        asr_advanced_layout.addLayout(dedup_threshold_row)
-
-        dedup_hint = QLabel(
-            t(
-                "Helps remove duplicate wording where audio sections join, keeping the fuller sentence when possible. Repeated dialogue at other times is kept."
-            ),
-            asr_filter_widget,
-        )
-        dedup_hint.setObjectName("asrDedupHint")
-        dedup_hint.setStyleSheet("color: #9fb3ca; font-size: 12px;")
-        dedup_hint.setWordWrap(True)
-        asr_filter_layout.addWidget(dedup_hint)
-
-        dedup_example = QLabel(
-            t('Example: "Today we are" + "Today we are going to school" → keep the fuller sentence.'),
-            asr_filter_widget,
-        )
-        dedup_example.setObjectName("asrDedupExample")
-        dedup_example.setStyleSheet("color: #9fb3ca; font-size: 12px;")
-        dedup_example.setWordWrap(True)
-        asr_filter_layout.addWidget(dedup_example)
-
-        hallucination_filter_cb = QCheckBox(t("Reduce made-up subtitles during silence"), asr_filter_widget)
-        hallucination_filter_cb.setObjectName("asrHallucinationFilterEnabledCheckBox")
-        hallucination_filter_cb.setChecked(asr_filter_options["hallucination_filter_enabled"])
-        asr_filter_layout.addWidget(hallucination_filter_cb)
-
-        hallucination_threshold_row = QHBoxLayout()
-        hallucination_threshold_label = QLabel(
-            t("Silence threshold (seconds):"), asr_advanced_widget
-        )
-        hallucination_threshold_label.setObjectName("asrHallucinationSilenceThresholdLabel")
-        hallucination_threshold_spin = QDoubleSpinBox(asr_advanced_widget)
-        hallucination_threshold_spin.setObjectName("asrHallucinationSilenceSecondsSpinBox")
-        hallucination_threshold_spin.setDecimals(1)
-        hallucination_threshold_spin.setRange(0.5, 10.0)
-        hallucination_threshold_spin.setSingleStep(0.5)
-        hallucination_threshold_spin.setValue(asr_filter_options["hallucination_silence_threshold"])
-        hallucination_threshold_row.addWidget(hallucination_threshold_label, 1)
-        hallucination_threshold_row.addWidget(hallucination_threshold_spin)
-        asr_advanced_layout.addLayout(hallucination_threshold_row)
-
-        hallucination_hint = QLabel(
-            t(
-                'Helps reduce subtitles that were not spoken, such as "Thanks for watching" appearing during silence. May make transcription slower or miss very quiet speech.'
-            ),
-            asr_filter_widget,
-        )
-        hallucination_hint.setObjectName("asrHallucinationHint")
-        hallucination_hint.setStyleSheet("color: #9fb3ca; font-size: 12px;")
-        hallucination_hint.setWordWrap(True)
-        asr_filter_layout.addWidget(hallucination_hint)
-
-        asr_advanced_button = QToolButton(asr_filter_widget)
-        asr_advanced_button.setObjectName("asrFilterAdvancedButton")
-        asr_advanced_button.setText(t("Advanced"))
-        asr_advanced_button.setCheckable(True)
-        asr_advanced_button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-        asr_advanced_button.setArrowType(Qt.RightArrow)
-        asr_advanced_button.setStyleSheet(
-            "QToolButton { color: #8ad7ff; border: none; padding: 4px 0; text-align: left; }"
-            "QToolButton:hover { color: #e0edff; }"
-        )
-        asr_advanced_button.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
-        asr_filter_layout.addWidget(asr_advanced_button)
-        asr_advanced_widget.setVisible(False)
-        asr_filter_layout.addWidget(asr_advanced_widget)
-
-        def update_asr_advanced_visibility(expanded):
-            asr_advanced_widget.setVisible(expanded)
-            asr_advanced_button.setArrowType(Qt.DownArrow if expanded else Qt.RightArrow)
-
-        asr_advanced_button.toggled.connect(update_asr_advanced_visibility)
-
-        def update_asr_filter_controls():
-            dedup_enabled = dedup_enabled_cb.isChecked()
-            dedup_threshold_label.setEnabled(dedup_enabled)
-            dedup_threshold_spin.setEnabled(dedup_enabled)
-            hallucination_enabled = hallucination_filter_cb.isChecked()
-            hallucination_threshold_label.setEnabled(hallucination_enabled)
-            hallucination_threshold_spin.setEnabled(hallucination_enabled)
-
-        dedup_enabled_cb.toggled.connect(update_asr_filter_controls)
-        hallucination_filter_cb.toggled.connect(update_asr_filter_controls)
-        update_asr_filter_controls()
-        asr_filter_widget.setVisible(is_whisper)
-        trans_layout.addWidget(asr_filter_widget)
-
-        # OCR Backend combo (RapidOCR vs Windows Media OCR)
-        ocr_backend_label = QLabel(t("OCR Engine:"), trans_content)
-        ocr_backend_label.setVisible(current_engine == "ocr")
-        ocr_backend_combo = QComboBox(trans_content)
-        ocr_backend_combo.addItem("RapidOCR (Default)", "rapidocr")
-        ocr_backend_combo.addItem("Windows Media OCR (Native)", "winocr")
-        current_ocr_backend = str(os.getenv("OCR_BACKEND", self.settings.value("ocr_backend", "rapidocr")) or "rapidocr").strip().lower()
-        idx = ocr_backend_combo.findData(current_ocr_backend)
-        if idx >= 0:
-            ocr_backend_combo.setCurrentIndex(idx)
-        ocr_backend_combo.setVisible(current_engine == "ocr")
-        trans_layout.addWidget(ocr_backend_label)
-        trans_layout.addWidget(ocr_backend_combo)
-
-        # OCR note for Windows OCR
-        ocr_backend_note = QLabel(trans_content)
-        ocr_backend_note.setWordWrap(True)
-        ocr_backend_note.setStyleSheet("color: #888888; font-size: 11px; margin-top: 2px; margin-bottom: 6px;")
-
-        def update_ocr_backend_note():
-            backend = str(ocr_backend_combo.currentData() or "rapidocr").strip().lower()
-            is_winocr = backend in ("winocr", "windows", "windows_ocr")
-            is_ocr = engine_combo.currentData() == "ocr"
-            if is_winocr and is_ocr:
-                try:
-                    from app.ocr_processor import get_windows_ocr_languages
-                    langs = get_windows_ocr_languages()
-                except Exception:
-                    langs = []
-                langs_str = ", ".join(langs) if langs else t("None detected")
-                ocr_backend_note.setText(
-                    t("Note: Windows Media OCR requires language packs installed in Windows Settings (Time & Language → Language → Add Language / OCR).\nCurrently installed: {langs}", langs=langs_str)
-                )
-                ocr_backend_note.setVisible(True)
-            else:
-                ocr_backend_note.setText("")
-                ocr_backend_note.setVisible(False)
-
-        ocr_backend_combo.currentIndexChanged.connect(update_ocr_backend_note)
-        update_ocr_backend_note()
-        trans_layout.addWidget(ocr_backend_note)
-
-        # OCR Region combo (only visible when OCR selected)
-        region_label = QLabel(t("Subtitle position:"), trans_content)
-        region_label.setVisible(current_engine == "ocr")
-        region_combo = QComboBox(trans_content)
-        region_combo.addItem("Bottom (default)", "bottom")
-        region_combo.addItem("Top", "top")
-        region_combo.addItem("Full frame", "full")
-        current_region = (os.getenv("OCR_SUBTITLE_REGION") or "bottom").strip().lower()
-        idx = region_combo.findData(current_region)
-        if idx >= 0:
-            region_combo.setCurrentIndex(idx)
-        region_combo.setVisible(current_engine == "ocr")
-        trans_layout.addWidget(region_label)
-        trans_layout.addWidget(region_combo)
-
-        sampling_label = QLabel(t("OCR sampling rate:"), trans_content)
-        sampling_label.setToolTip("Higher rates catch shorter subtitle flashes but process more video frames.")
-        sampling_label.setVisible(current_engine == "ocr")
-        sampling_combo = QComboBox(trans_content)
-        sampling_combo.addItem("Auto (recommended)", "auto")
-        sampling_combo.addItem("1 FPS (lighter)", "1")
-        sampling_combo.addItem("1.5 FPS", "1.5")
-        sampling_combo.addItem("2 FPS", "2")
-        sampling_combo.addItem("3 FPS", "3")
-        sampling_combo.addItem("4 FPS (short flashes)", "4")
-        current_sampling_fps = str(os.getenv("OCR_SAMPLING_FPS") or "auto").strip().lower()
-        idx = sampling_combo.findData(current_sampling_fps)
-        sampling_combo.setCurrentIndex(idx if idx >= 0 else 0)
-        sampling_combo.setVisible(current_engine == "ocr")
-        trans_layout.addWidget(sampling_label)
-        trans_layout.addWidget(sampling_combo)
-
-        # CapCut STT Settings Section
-        is_capcut_stt = current_engine == "capcut"
-        capcut_stt_widget = QWidget(trans_content)
-        capcut_stt_layout = QVBoxLayout(capcut_stt_widget)
-        capcut_stt_layout.setContentsMargins(0, 0, 0, 0)
-        capcut_stt_layout.setSpacing(10)
-
-        capcut_stt_title = QLabel(t("CapCut STT Settings"), capcut_stt_widget)
-        capcut_stt_title.setObjectName("statusHeadline")
-        capcut_stt_layout.addWidget(capcut_stt_title)
-
-        def _make_capcut_backend_combo(parent):
-            combo = QComboBox(parent)
-            combo.addItem(t("CapCut Web (default)"), "web")
-            combo.addItem(t("CapCut PC (background, experimental)"), "pc")
-            selected = str(os.getenv("CAPCUT_BACKEND") or self.settings.value("capcut_backend", "web")).strip().lower()
-            combo.setCurrentIndex(max(0, combo.findData(selected)))
-            return combo
-
-        capcut_stt_backend_row = QHBoxLayout()
-        capcut_stt_backend_row.addWidget(QLabel(t("CapCut connection:"), capcut_stt_widget))
-        capcut_stt_backend_combo = _make_capcut_backend_combo(capcut_stt_widget)
-        capcut_stt_backend_combo.setObjectName("capcut_stt_backend_combo")
-        capcut_stt_backend_row.addWidget(capcut_stt_backend_combo, 1)
-        capcut_stt_layout.addLayout(capcut_stt_backend_row)
-        capcut_stt_backend_hint = QLabel(t("Shared with CapCut TTS. The PC installation folder can be set in the CapCut tab."), capcut_stt_widget)
-        capcut_stt_backend_hint.setWordWrap(True)
-        capcut_stt_backend_hint.setObjectName("helperLabel")
-        capcut_stt_layout.addWidget(capcut_stt_backend_hint)
-
-        capcut_chunk_row = QHBoxLayout()
-        capcut_chunk_label = QLabel(t("STT Chunk duration:"), capcut_stt_widget)
-        capcut_chunk_combo = QComboBox(capcut_stt_widget)
-        capcut_chunk_combo.setObjectName("capcut_stt_chunk_combo")
-        capcut_chunk_combo.addItem(t("5 minutes"), "300")
-        capcut_chunk_combo.addItem(t("10 minutes (default)"), "600")
-        capcut_chunk_combo.addItem("15 minutes", "900")
-        capcut_chunk_combo.addItem("20 minutes", "1200")
-        capcut_chunk_combo.addItem("30 minutes", "1800")
-        current_chunk = str(os.getenv("CAPCUT_STT_CHUNK_SECONDS", self.settings.value("capcut_stt_chunk_seconds", "600"))).strip()
-        idx = capcut_chunk_combo.findData(current_chunk)
-        capcut_chunk_combo.setCurrentIndex(idx if idx >= 0 else capcut_chunk_combo.findData("600"))
-        capcut_chunk_row.addWidget(capcut_chunk_label)
-        capcut_chunk_row.addWidget(capcut_chunk_combo, 1)
-        capcut_stt_layout.addLayout(capcut_chunk_row)
-
-        capcut_stt_workers_row = QHBoxLayout()
-        capcut_stt_workers_label = QLabel(t("STT Workers:"), capcut_stt_widget)
-        capcut_stt_workers_combo = QComboBox(capcut_stt_widget)
-        for w in ("1", "2", "3", "4", "5", "8", "10"):
-            capcut_stt_workers_combo.addItem(f"{w} workers" + (" (default)" if w == "5" else "") if w != "1" else "1 worker", w)
-        current_stt_workers = str(os.getenv("CAPCUT_STT_WORKERS", self.settings.value("capcut_stt_workers", "5"))).strip()
-        idx = capcut_stt_workers_combo.findData(current_stt_workers)
-        capcut_stt_workers_combo.setCurrentIndex(idx if idx >= 0 else 4)
-        capcut_stt_workers_row.addWidget(capcut_stt_workers_label)
-        capcut_stt_workers_row.addWidget(capcut_stt_workers_combo, 1)
-        capcut_stt_layout.addLayout(capcut_stt_workers_row)
-
-        capcut_stt_hint = QLabel(t("Chunking audio and running concurrent workers speeds up STT processing."), capcut_stt_widget)
-        capcut_stt_hint.setObjectName("helperLabel")
-        capcut_stt_hint.setWordWrap(True)
-        capcut_stt_layout.addWidget(capcut_stt_hint)
-        capcut_language_hint = QLabel(t("For Vietnamese, English and other non-Chinese audio, select the source language explicitly. Auto Detect may recognize it incorrectly."), capcut_stt_widget)
-        capcut_language_hint.setObjectName("helperLabel")
-        capcut_language_hint.setWordWrap(True)
-        capcut_stt_layout.addWidget(capcut_language_hint)
-
-        capcut_stt_widget.setVisible(is_capcut_stt)
-        trans_layout.addWidget(capcut_stt_widget)
-
-        def update_engine_fields():
-            engine_val = engine_combo.currentData()
-            is_ocr = engine_val == "ocr"
-            is_whisper = engine_val == "whisper"
-            is_capcut_engine = engine_val == "capcut"
-            _toggle_visible(whisper_title, is_whisper)
-            _toggle_visible(whisper_combo, is_whisper)
-            _toggle_visible(asr_filter_widget, is_whisper)
-            _toggle_visible(ocr_backend_label, is_ocr)
-            _toggle_visible(ocr_backend_combo, is_ocr)
-            update_ocr_backend_note()
-            _toggle_visible(region_label, is_ocr)
-            _toggle_visible(region_combo, is_ocr)
-            _toggle_visible(sampling_label, is_ocr)
-            _toggle_visible(sampling_combo, is_ocr)
-            _toggle_visible(capcut_stt_widget, is_capcut_engine)
-
-        engine_combo.currentIndexChanged.connect(update_engine_fields)
-        update_engine_fields()
-
-        trans_layout.addStretch(1)
-        tabs.addTab(trans_scroll, t("Transcription"))
-
-        # =========================================================================
-        # Tab 2: AI Translation
-        # =========================================================================
-        trans2_scroll, trans2_content, trans2_layout = _make_tab_scroll_widget()
-
-        try:
-            from translation.providers.browser_bridge_provider import (
-                ensure_bridge_server_running,
-                get_bridge_status,
-                request_open_web_tab,
-            )
-            ensure_bridge_server_running()
-        except Exception:
-            get_bridge_status = lambda: {"ok": False, "extension_connected": False}
-            request_open_web_tab = lambda platform="gemini", temporary_chat=True: {"ok": False}
-
-        provider_layout = QHBoxLayout()
-        provider_label = QLabel(t("Translator Provider:"), trans2_content)
-        provider_layout.addWidget(provider_label)
-        provider_combo = QComboBox(trans2_content)
-        provider_combo.addItem("Google Translate (free, no key)", "google")
-        provider_combo.addItem("Bing Translator (free, no key)", "bing")
-        provider_combo.addItem(t("Direct Browser AI (Gemini / ChatGPT Web)"), "browser_ai")
-        provider_combo.addItem("Google AI Studio", "google_ai_studio")
-        provider_combo.addItem("OpenAI", "openai")
-        provider_combo.addItem("Ollama (Local)", "ollama")
-        current_provider = (os.getenv("OPENAI_PROVIDER") or os.getenv("AI_POLISHER_PROVIDER") or self.settings.value("translation_provider", "google")).strip().lower()
-        if current_provider == "gemini":
-            current_provider = "google_ai_studio"
-        elif current_provider in ("gemini_web", "chatgpt_web"):
-            current_provider = "browser_ai"
-        if current_provider not in {"google", "bing", "google_ai_studio", "openai", "ollama", "browser_ai"}:
-            current_provider = "google"
-        idx = provider_combo.findData(current_provider)
-        if idx >= 0:
-            provider_combo.setCurrentIndex(idx)
-        provider_layout.addWidget(provider_combo, 1)
-        trans2_layout.addLayout(provider_layout)
-
-        def _provider_values(provider):
-            if provider == "google_ai_studio":
-                legacy = str(os.getenv("OPENAI_PROVIDER") or "").strip().lower() == "gemini"
-                return (
-                    os.getenv("GOOGLE_AI_STUDIO_API_KEY", "") or (os.getenv("OPENAI_API_KEY", "") if legacy else "") or str(self.settings.value("google_ai_studio_api_key", "") or ""),
-                    os.getenv("GOOGLE_AI_STUDIO_MODEL", "") or (os.getenv("OPENAI_MODEL", "") if legacy else "") or str(self.settings.value("google_ai_studio_model", "") or ""),
-                    os.getenv("GOOGLE_AI_STUDIO_BASE_URL", "") or (os.getenv("OPENAI_BASE_URL", "") if legacy else "") or str(self.settings.value("google_ai_studio_base_url", "") or ""),
-                )
-            elif provider == "ollama":
-                return (
-                    "",
-                    os.getenv("OLLAMA_MODEL", "") or os.getenv("OPENAI_MODEL", "") or str(self.settings.value("ollama_model", "") or "gemma4:31b-cloud"),
-                    os.getenv("OLLAMA_BASE_URL", "") or os.getenv("OPENAI_BASE_URL", "") or str(self.settings.value("ollama_base_url", "") or "http://localhost:11434/v1"),
-                )
-            return (
-                os.getenv("OPENAI_API_KEY", "") or str(self.settings.value("openai_api_key", "") or ""),
-                os.getenv("OPENAI_MODEL", "") or str(self.settings.value("openai_model", "") or ""),
-                os.getenv("OPENAI_BASE_URL", "") or str(self.settings.value("openai_base_url", "") or ""),
-            )
-
-        initial_key, initial_model, initial_base_url = _provider_values(current_provider)
-
-        key_section_widget = QWidget(trans2_content)
-        key_layout = QVBoxLayout(key_section_widget)
-        key_layout.setContentsMargins(0, 0, 0, 0)
-        key_label = QLabel(t("API Key:"), key_section_widget)
-        key_edit = QLineEdit(key_section_widget)
-        key_edit.setEchoMode(QLineEdit.Password)
-        key_edit.setText(initial_key)
-        key_layout.addWidget(key_label)
-        key_layout.addWidget(key_edit)
-        trans2_layout.addWidget(key_section_widget)
-
-        model_layout = QVBoxLayout()
-        model_label = QLabel(t("AI Model:"), trans2_content)
-        model_edit = QLineEdit(trans2_content)
-        model_edit.setText(initial_model)
-        model_layout.addWidget(model_label)
-        model_layout.addWidget(model_edit)
-        trans2_layout.addLayout(model_layout)
-
-        base_url_layout = QVBoxLayout()
-        base_url_label = QLabel("API URL:", trans2_content)
-        base_url_edit = QLineEdit(trans2_content)
-        base_url_edit.setText(initial_base_url)
-        base_url_layout.addWidget(base_url_label)
-        base_url_layout.addWidget(base_url_edit)
-        trans2_layout.addLayout(base_url_layout)
-
-        browser_ai_widget = QWidget(trans2_content)
-        browser_ai_layout = QVBoxLayout(browser_ai_widget)
-        browser_ai_layout.setContentsMargins(0, 0, 0, 0)
-        browser_ai_layout.setSpacing(8)
-
-        browser_platform_layout = QHBoxLayout()
-        browser_platform_label = QLabel(t("Web AI Platform:"), browser_ai_widget)
-        browser_platform_combo = QComboBox(browser_ai_widget)
-        browser_platform_combo.addItem("Google Gemini Web (gemini.google.com)", "gemini")
-        browser_platform_combo.addItem("ChatGPT Web (chatgpt.com)", "chatgpt")
-        initial_browser_plat = str(os.getenv("CAPCAP_BROWSER_AI_PLATFORM") or self.settings.value("browser_ai_platform", "gemini") or "gemini").strip().lower()
-        idx_bp = browser_platform_combo.findData(initial_browser_plat)
-        if idx_bp >= 0:
-            browser_platform_combo.setCurrentIndex(idx_bp)
-        browser_platform_layout.addWidget(browser_platform_label)
-        browser_platform_layout.addWidget(browser_platform_combo, 1)
-        browser_ai_layout.addLayout(browser_platform_layout)
-
-        browser_temp_chat_cb = QCheckBox(t("Temporary chat / Do not save chat history (prevents chat clutter)"), browser_ai_widget)
-        initial_temp_chat = str(os.getenv("CAPCAP_BROWSER_AI_TEMP_CHAT", self.settings.value("browser_ai_temp_chat", "1"))).strip().lower() not in ("0", "false", "no")
-        browser_temp_chat_cb.setChecked(initial_temp_chat)
-        browser_temp_chat_cb.setToolTip(t("Uses Temporary Chat on ChatGPT and verifies Temporary Chat is enabled on Gemini before sending. If unavailable, translation stops with an error."))
-        browser_ai_layout.addWidget(browser_temp_chat_cb)
-
-        browser_workers_row = QHBoxLayout()
-        browser_workers_row.addWidget(QLabel(t("Concurrent batches:"), browser_ai_widget))
-        browser_workers_combo = QComboBox(browser_ai_widget)
-        browser_workers_combo.setObjectName("browserAIWorkersComboBox")
-        browser_workers_combo.addItem(t("1 — Sequential"), "1")
-        for browser_worker_count in (2, 3, 4):
-            browser_workers_combo.addItem(t("{count} — Parallel, separate chats", count=browser_worker_count), str(browser_worker_count))
-        browser_workers_combo.setToolTip(t("Each parallel batch uses a separate tab or window. Keep Gemini windows visible and uncovered. Speed depends on your AI account limits."))
-        initial_workers = str(os.getenv("CAPCAP_BROWSER_AI_WORKERS") or self.settings.value("browser_ai_workers", "1"))
-        browser_workers_combo.setCurrentIndex(max(0, browser_workers_combo.findData(initial_workers)))
-        browser_workers_row.addWidget(browser_workers_combo, 1)
-        browser_ai_layout.addLayout(browser_workers_row)
-        browser_workers_hint = QLabel(t("While translating, keep GPT/Gemini windows visible and large enough to show the chat controls. Do not minimize them to the taskbar or cover them completely; this may delay sending or reading replies."), browser_ai_widget)
-        browser_workers_hint.setWordWrap(True)
-        browser_ai_layout.addWidget(browser_workers_hint)
-
-        ext_status_label = QLabel(browser_ai_widget)
-        ext_status_label.setWordWrap(True)
-        browser_ai_layout.addWidget(ext_status_label)
-
-        extension_update_note = t(
-            "After updating CapCap, click Reload for the CapCap extension at chrome://extensions or edge://extensions, then refresh open GPT/Gemini tabs. "
-            "If the extension is in a different folder, update that copy or use Load unpacked with the new folder first."
-        )
-
-        def refresh_extension_status():
-            st = get_bridge_status()
-            if st.get("extension_connected"):
-                port = st.get("port", 18765)
-                ext_status_label.setText(t("🟢 Browser Extension Connected (Port {port}) — Synchronized with CapCap", port=port))
-                ext_status_label.setStyleSheet("color: #34d399; font-weight: 500;")
-            else:
-                ext_status_label.setText(t("⚪ Browser Extension Not Connected — Click 'Quick Install Extension' below"))
-                ext_status_label.setStyleSheet("color: #fbbf24; font-weight: 500;")
-
-        def _on_browser_settings_changed():
-            plat = browser_platform_combo.currentData() or "gemini"
-            temp_chat = browser_temp_chat_cb.isChecked()
-            os.environ["CAPCAP_BROWSER_AI_PLATFORM"] = plat
-            os.environ["CAPCAP_BROWSER_AI_TEMP_CHAT"] = "1" if temp_chat else "0"
-            os.environ["CAPCAP_BROWSER_AI_WORKERS"] = browser_workers_combo.currentData() or "1"
-
-        browser_platform_combo.currentIndexChanged.connect(_on_browser_settings_changed)
-        browser_temp_chat_cb.toggled.connect(_on_browser_settings_changed)
-        browser_workers_combo.currentIndexChanged.connect(_on_browser_settings_changed)
-
-        def _install_extension():
-            from app.utils.browser_extension_utils import get_browser_extension_dir
-            try:
-                ext_dir = get_browser_extension_dir()
-            except FileNotFoundError as exc:
-                QMessageBox.warning(dialog, t("Quick Install Extension"), str(exc))
-                return
-            QApplication.clipboard().setText(ext_dir)
-            try:
-                os.startfile(ext_dir)
-            except Exception:
-                pass
-            QMessageBox.information(
-                dialog,
-                t("Quick Install Browser Extension (1-Time Setup)"),
-                t(
-                    "1. Open Chrome or Edge and navigate to chrome://extensions (or edge://extensions).\n"
-                    "2. Turn ON Developer mode in the top right.\n"
-                    "3. Click 'Load unpacked' and paste (Ctrl+V) the folder path already copied to your clipboard (or drag and drop the opened 'browser_extension' folder into the browser)."
-                ) + "\n\n" + extension_update_note,
-            )
-
-        def _open_web_tab():
-            plat = browser_platform_combo.currentData() or "gemini"
-            temp_chat = browser_temp_chat_cb.isChecked()
-            os.environ["CAPCAP_BROWSER_AI_PLATFORM"] = plat
-            os.environ["CAPCAP_BROWSER_AI_TEMP_CHAT"] = "1" if temp_chat else "0"
-            request_open_web_tab(platform=plat, temporary_chat=temp_chat)
-
-        ext_btn_row = QHBoxLayout()
-        install_ext_btn = QPushButton(t("Quick Install Extension"), browser_ai_widget)
-        install_ext_btn.clicked.connect(_install_extension)
-        open_web_btn = QPushButton(t("Open Web AI Tab"), browser_ai_widget)
-        open_web_btn.clicked.connect(_open_web_tab)
-        ext_btn_row.addWidget(install_ext_btn)
-        ext_btn_row.addWidget(open_web_btn)
-        browser_ai_layout.addLayout(ext_btn_row)
-
-        extension_update_hint = QLabel(extension_update_note, browser_ai_widget)
-        extension_update_hint.setWordWrap(True)
-        extension_update_hint.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        browser_ai_layout.addWidget(extension_update_hint)
-
-        ext_status_timer = QTimer(dialog)
-        def _poll_ext_status():
-            if provider_combo.currentData() == "browser_ai":
-                refresh_extension_status()
-        ext_status_timer.timeout.connect(_poll_ext_status)
-        ext_status_timer.start(1500)
-        dialog.finished.connect(ext_status_timer.stop)
-
-        trans2_layout.addWidget(browser_ai_widget)
-
-        # Translation Prompt Preset Selector
-        preset_layout = QVBoxLayout()
-        preset_layout.setSpacing(4)
-        preset_label = QLabel(t("Default Prompt Preset:"), trans2_content)
-        translation_preset_combo = QComboBox(trans2_content)
-
-        try:
-            from translation import load_translation_presets
-            available_presets = load_translation_presets()
-        except Exception:
-            available_presets = []
-
-        for p in available_presets:
-            p_id = p.get("id", "")
-            p_name = p.get("name", p_id)
-            translation_preset_combo.addItem(p_name, p_id)
-
-        initial_preset_id = str(
-            self.settings.value("translation_preset_id", os.getenv("CAPCAP_TRANSLATION_PRESET_ID", "general_default"))
-            or os.getenv("CAPCAP_TRANSLATION_PRESET_ID", "general_default")
-        ).strip()
-        idx_preset = translation_preset_combo.findData(initial_preset_id)
-        if idx_preset >= 0:
-            translation_preset_combo.setCurrentIndex(idx_preset)
-        elif translation_preset_combo.count() > 0:
-            translation_preset_combo.setCurrentIndex(0)
-
-        preset_desc_label = QLabel("", trans2_content)
-        preset_desc_label.setObjectName("helperLabel")
-        preset_desc_label.setWordWrap(True)
-
-        def _update_preset_desc():
-            curr_id = translation_preset_combo.currentData()
-            for p in available_presets:
-                if p.get("id") == curr_id:
-                    preset_desc_label.setText(t(p.get("description", "")))
-                    break
-            else:
-                preset_desc_label.setText("")
-
-        translation_preset_combo.currentIndexChanged.connect(_update_preset_desc)
-        _update_preset_desc()
-
-        preset_layout.addWidget(preset_label)
-        preset_layout.addWidget(translation_preset_combo)
-        preset_layout.addWidget(preset_desc_label)
-        trans2_layout.addLayout(preset_layout)
-
-        auto_context_cb = QCheckBox(t("Auto-detect dialogue context & character pronouns"), trans2_content)
-        initial_auto_context = str(
-            self.settings.value("auto_translation_context", os.getenv("CAPCAP_AUTO_TRANSLATION_CONTEXT", "1"))
-            or os.getenv("CAPCAP_AUTO_TRANSLATION_CONTEXT", "1")
-        ).strip().lower() not in ("0", "false", "no")
-        auto_context_cb.setChecked(initial_auto_context)
-        auto_context_cb.setToolTip(
-            "Analyzes dialogue context and speaker relationships across segments to build character profiles "
-            "and bidirectional pronoun addressing rules (address_rules) for consistent translation."
-        )
-        trans2_layout.addWidget(auto_context_cb)
-
-        provider_hint = QLabel("Get an API key at https://aistudio.google.com/apikey", trans2_content)
-        provider_hint.setObjectName("helperLabel")
-        provider_hint.setWordWrap(True)
-        trans2_layout.addWidget(provider_hint)
-
-        test_btn = QPushButton(t("Test Connection"), trans2_content)
-        test_status = QLabel("", trans2_content)
-        test_status.setObjectName("helperLabel")
-        test_row = QHBoxLayout()
-        test_row.addWidget(test_btn)
-        test_row.addWidget(test_status, 1)
-        trans2_layout.addLayout(test_row)
-
-        def test_ai_connection():
-            url = base_url_edit.text().strip()
-            provider = provider_combo.currentData()
-            key = key_edit.text().strip() or ("ollama" if provider == "ollama" else "")
-            model = model_edit.text().strip()
-            if not url:
-                test_status.setText(t("Enter a server URL first."))
-                return
-            if not key:
-                test_status.setText(t("Enter an API key first."))
-                return
-            if not model:
-                test_status.setText(t("Enter a model name first."))
-                return
-            test_status.setText(t("Testing..."))
-            test_status.repaint()
-            try:
-                from openai import OpenAI
-                client = OpenAI(api_key=key, base_url=url, timeout=15.0)
-                client.chat.completions.create(
-                    model=model,
-                    messages=[{"role": "user", "content": "Reply with OK."}],
-                    max_tokens=8,
-                )
-                test_status.setText(t("Connected: {model}", model=model))
-            except Exception as e:
-                if provider == "ollama":
-                    self.log(f"[Ollama] Connection test failed: {e}")
-                    test_status.setText(t("Unable to connect to Ollama. Please check your connection and settings."))
-                else:
-                    test_status.setText(t("Failed: {error}", error=e))
-
-        test_btn.clicked.connect(test_ai_connection)
-
-        def update_provider_fields():
-            p = provider_combo.currentData()
-            model_edit.setPlaceholderText("")
-            is_browser_ai = p == "browser_ai"
-            is_ai = p not in ("google", "bing")
-            is_google_ai_studio = p == "google_ai_studio"
-            is_openai = p == "openai"
-            _toggle_visible(key_section_widget, is_google_ai_studio or is_openai)
-            _toggle_visible(base_url_label, is_ai and not is_browser_ai)
-            _toggle_visible(base_url_edit, is_ai and not is_browser_ai)
-            _toggle_visible(preset_label, is_ai)
-            _toggle_visible(translation_preset_combo, is_ai)
-            _toggle_visible(preset_desc_label, is_ai)
-            _toggle_visible(auto_context_cb, is_ai)
-            _toggle_visible(test_btn, is_ai and not is_browser_ai)
-            _toggle_visible(test_status, is_ai and not is_browser_ai)
-            _toggle_visible(model_label, is_ai and not is_browser_ai)
-            _toggle_visible(model_edit, is_ai and not is_browser_ai)
-            _toggle_visible(browser_ai_widget, is_browser_ai)
-            if p == "google":
-                provider_hint.setText(t("Free Google web translate, no API key needed. Lower quality than AI translation."))
-                key_edit.clear()
-                model_edit.clear()
-                base_url_edit.clear()
-            elif p == "bing":
-                provider_hint.setText(t("Free Bing web translate, no API key needed. Lower quality than AI translation."))
-                key_edit.clear()
-                model_edit.clear()
-                base_url_edit.clear()
-            elif is_browser_ai:
-                provider_hint.setText(t("Translates directly using your logged-in Google Gemini or ChatGPT browser tab via the CapCap Extension. Free, no API key needed."))
-                refresh_extension_status()
-            elif is_google_ai_studio:
-                model_label.setText(t("AI Model:"))
-                key, model, base_url = _provider_values(p)
-                key_edit.setText(key)
-                model_edit.setText(model)
-                base_url_edit.setText(base_url or "https://generativelanguage.googleapis.com/v1beta/openai/")
-                if not model_edit.text().strip():
-                    model_edit.setText("gemini-3.7-flash")
-                provider_hint.setText(t("Use a Google AI Studio Gemini API key: https://aistudio.google.com/apikey"))
-            elif is_openai:
-                model_label.setText(t("AI Model:"))
-                key, model, base_url = _provider_values(p)
-                key_edit.setText(key)
-                model_edit.setText(model)
-                base_url_edit.setText(base_url or "https://api.openai.com/v1/")
-                if not model_edit.text().strip():
-                    model_edit.setText("gpt-4o-mini")
-                provider_hint.setText(t("Get an API key at https://platform.openai.com/api-keys"))
-            elif p == "ollama":
-                model_label.setText(t("AI Model:"))
-                key, model, base_url = _provider_values(p)
-                base_url_edit.setText(base_url or "http://localhost:11434/v1")
-                key_edit.clear()
-                model_edit.setText(model or "gemma4:31b-cloud")
-                provider_hint.setText(t("Requires a running Ollama server. Speed depends on your hardware; tasks will fail/fallback if timeout expires."))
-            model_edit.setReadOnly(False)
-
-        provider_combo.currentIndexChanged.connect(update_provider_fields)
-        update_provider_fields()
-
-        trans2_layout.addStretch(1)
-        tabs.addTab(trans2_scroll, t("AI Translation"))
-
-        # =========================================================================
-        # Tab 3: ElevenLabs
-        # =========================================================================
-        elevenlabs_scroll, elevenlabs_content, elevenlabs_layout = _make_tab_scroll_widget()
-
-        # ElevenLabs API Settings Section
-        elevenlabs_settings_widget = QWidget(elevenlabs_content)
-        elevenlabs_settings_layout = QVBoxLayout(elevenlabs_settings_widget)
-        elevenlabs_settings_layout.setContentsMargins(0, 0, 0, 0)
-        elevenlabs_settings_layout.setSpacing(10)
-
-        elevenlabs_title = QLabel(t("ElevenLabs API Settings"), elevenlabs_settings_widget)
-        elevenlabs_title.setObjectName("statusHeadline")
-        elevenlabs_settings_layout.addWidget(elevenlabs_title)
-
-        elevenlabs_key_layout = QVBoxLayout()
-        elevenlabs_key_label = QLabel(t("API Key:"), elevenlabs_settings_widget)
-        elevenlabs_key_edit = QLineEdit(elevenlabs_settings_widget)
-        elevenlabs_key_edit.setObjectName("elevenlabs_api_key")
-        elevenlabs_key_edit.setEchoMode(QLineEdit.Password)
-        elevenlabs_key_edit.setPlaceholderText("sk-...")
-        elevenlabs_key_edit.setText(os.getenv("ELEVENLABS_API_KEY", self.settings.value("elevenlabs_api_key", "")))
-        elevenlabs_key_layout.addWidget(elevenlabs_key_label)
-        elevenlabs_key_layout.addWidget(elevenlabs_key_edit)
-        elevenlabs_settings_layout.addLayout(elevenlabs_key_layout)
-
-        elevenlabs_model_layout = QVBoxLayout()
-        elevenlabs_model_label = QLabel(t("Model:"), elevenlabs_settings_widget)
-        elevenlabs_model_combo = QComboBox(elevenlabs_settings_widget)
-        try:
-            from app.engines.elevenlabs_tts import DEFAULT_ELEVENLABS_MODELS, fetch_elevenlabs_models
-        except ImportError:
-            from engines.elevenlabs_tts import DEFAULT_ELEVENLABS_MODELS, fetch_elevenlabs_models
-
-        for m in DEFAULT_ELEVENLABS_MODELS:
-            elevenlabs_model_combo.addItem(t(m["name"]), m["model_id"])
-
-        current_el_model = os.getenv("ELEVENLABS_MODEL", self.settings.value("elevenlabs_model", "eleven_turbo_v2_5"))
-        if current_el_model == "eleven_multilingual_v2":
-            current_el_model = "eleven_turbo_v2_5"
-        el_model_idx = elevenlabs_model_combo.findData(current_el_model)
-        elevenlabs_model_combo.setCurrentIndex(el_model_idx if el_model_idx >= 0 else 2) # eleven_turbo_v2_5
-        elevenlabs_model_layout.addWidget(elevenlabs_model_label)
-        elevenlabs_model_layout.addWidget(elevenlabs_model_combo)
-        elevenlabs_settings_layout.addLayout(elevenlabs_model_layout)
-
-        elevenlabs_workers_layout = QVBoxLayout()
-        elevenlabs_workers_label = QLabel(t("Parallel Workers:"), elevenlabs_settings_widget)
-        elevenlabs_workers_combo = QComboBox(elevenlabs_settings_widget)
-        elevenlabs_workers_combo.addItem(t("1 worker (Safe / Slow network)"), "1")
-        elevenlabs_workers_combo.addItem(t("2 workers (Recommended for Free tier)"), "2")
-        elevenlabs_workers_combo.addItem(t("3 workers 🔒 (Paid Plan Required)"), "3")
-        elevenlabs_workers_combo.addItem(t("4 workers 🔒 (Paid Plan Required)"), "4")
-
-        saved_workers = str(os.getenv("ELEVENLABS_TTS_WORKERS", self.settings.value("elevenlabs_tts_workers", "2"))).strip()
-        worker_idx = elevenlabs_workers_combo.findData(saved_workers)
-        elevenlabs_workers_combo.setCurrentIndex(worker_idx if worker_idx >= 0 else 1)
-
-        def _update_workers_combo_state(tier: str):
-            update_elevenlabs_workers_combo_state(elevenlabs_workers_combo, tier)
-
-        elevenlabs_workers_layout.addWidget(elevenlabs_workers_label)
-        elevenlabs_workers_layout.addWidget(elevenlabs_workers_combo)
-        elevenlabs_settings_layout.addLayout(elevenlabs_workers_layout)
-
-        elevenlabs_sub_label = QLabel(elevenlabs_settings_widget)
-        elevenlabs_sub_label.setObjectName("helperLabel")
-        saved_key = os.getenv("ELEVENLABS_API_KEY", self.settings.value("elevenlabs_api_key", "")).strip()
-
-        _format_sub_label = format_elevenlabs_sub_label
-        try:
-            try:
-                from app.engines.elevenlabs_tts import read_elevenlabs_voice_cache
-            except ImportError:
-                from engines.elevenlabs_tts import read_elevenlabs_voice_cache
-            cached_account = read_elevenlabs_voice_cache(saved_key, allow_expired=True) if saved_key else {}
-            c_sub = cached_account.get("user_subscription", {}) if isinstance(cached_account, dict) else {}
-        except Exception:
-            c_sub = {}
-        c_tier = str(c_sub.get("tier", "free") or "free").strip().lower() if isinstance(c_sub, dict) else "free"
-        elevenlabs_sub_label.setText(_format_sub_label(c_sub, saved_key))
-        _update_workers_combo_state(c_tier)
-
-        elevenlabs_sync_btn = QPushButton(t("\U0001f504 Sync voices from ElevenLabs"), elevenlabs_settings_widget)
-        elevenlabs_sync_status = QLabel("", elevenlabs_settings_widget)
-        elevenlabs_sync_status.setObjectName("helperLabel")
-        sync_session = {"open": True, "result": None}
-        save_button_ref = []
-        dialog.finished.connect(lambda *_args: sync_session.update(open=False))
-
-        def _finish_sync_worker(worker):
-            if getattr(self, "_elevenlabs_sync_worker", None) is worker:
-                self._elevenlabs_sync_worker = None
-            try:
-                worker.deleteLater()
-            except RuntimeError:
-                pass
-
-        def _sync_result_ready(result):
-            # QDialog.finished flips this flag before its child widgets are
-            # deleted. Late network completions after Cancel are discarded.
-            if not sync_session["open"]:
-                return
-            result = result if isinstance(result, dict) else {}
-            snapshot_key = str(result.get("api_key", "") or "").strip()
-            current_field_key = elevenlabs_key_edit.text().strip()
-            if snapshot_key != current_field_key:
-                elevenlabs_sync_status.setText(t("API Key changed during sync; the result was discarded."))
-            elif result.get("error"):
-                elevenlabs_sync_status.setText(t("Sync failed."))
-                QMessageBox.critical(dialog, "ElevenLabs", str(result.get("error")))
-            else:
-                payload = result.get("payload")
-                voices = payload.get("voices", []) if isinstance(payload, dict) else None
-                models = result.get("models", [])
-                if not isinstance(voices, list):
-                    elevenlabs_sync_status.setText(t("Sync failed."))
-                    QMessageBox.critical(dialog, "ElevenLabs", t("ElevenLabs returned an invalid voice catalog."))
-                else:
-                    sync_session["result"] = {"api_key": snapshot_key, "payload": payload}
-                    valid_models = [
-                        (str(item.get("model_id", "") or "").strip(), str(item.get("name", "") or "").strip())
-                        for item in models if isinstance(item, dict)
-                    ] if isinstance(models, list) else []
-                    valid_models = [(model_id, name or model_id) for model_id, name in valid_models if model_id]
-                    if valid_models:
-                        saved_selected = elevenlabs_model_combo.currentData()
-                        elevenlabs_model_combo.clear()
-                        for model_id, model_name in valid_models:
-                            elevenlabs_model_combo.addItem(t(model_name), model_id)
-                        selected_idx = elevenlabs_model_combo.findData(saved_selected)
-                        if selected_idx < 0:
-                            selected_idx = elevenlabs_model_combo.findData("eleven_turbo_v2_5")
-                        elevenlabs_model_combo.setCurrentIndex(max(0, selected_idx))
-
-                    sub_info = payload.get("user_subscription", {}) if isinstance(payload, dict) else {}
-                    elevenlabs_sub_label.setText(_format_sub_label(sub_info, snapshot_key))
-                    tier = str(sub_info.get("tier", "free") or "free") if isinstance(sub_info, dict) else "free"
-                    _update_workers_combo_state(tier)
-                    elevenlabs_sync_status.setText(
-                        t("Successfully synced {count} voices. Save to apply.", count=len(voices))
-                    )
-
-            elevenlabs_sync_btn.setEnabled(True)
-            elevenlabs_sync_btn.setText(t("\U0001f504 Sync voices from ElevenLabs"))
-            for button in save_button_ref:
-                button.setEnabled(True)
-
-        def _sync_elevenlabs_voices():
-            key = elevenlabs_key_edit.text().strip()
-            if not key:
-                QMessageBox.warning(dialog, "ElevenLabs", t("Please enter your API Key first."))
-                return
-            active_worker = getattr(self, "_elevenlabs_sync_worker", None)
-            if active_worker is not None and active_worker.isRunning():
-                elevenlabs_sync_status.setText(t("A voice sync is already running."))
-                return
-            worker = ElevenLabsSettingsSyncWorker(key, self)
-            self._elevenlabs_sync_worker = worker
-            worker.completed.connect(_sync_result_ready)
-            worker.finished.connect(lambda w=worker: _finish_sync_worker(w))
-            elevenlabs_sync_btn.setEnabled(False)
-            elevenlabs_sync_btn.setText(t("Syncing..."))
-            elevenlabs_sync_status.setText(t("Fetching voices, models, and account plan..."))
-            for button in save_button_ref:
-                button.setEnabled(False)
-            worker.start()
-
-        elevenlabs_sync_btn.clicked.connect(_sync_elevenlabs_voices)
-        elevenlabs_settings_layout.addWidget(elevenlabs_sync_btn)
-        elevenlabs_settings_layout.addWidget(elevenlabs_sync_status)
-        elevenlabs_settings_layout.addWidget(elevenlabs_sub_label)
-
-        # ElevenLabs Guide Card
-        guide_card = QFrame(elevenlabs_settings_widget)
-        guide_card.setStyleSheet(
-            """
-            QFrame {
-                background-color: #132033;
-                border: 1px solid #2f4868;
-                border-radius: 8px;
-            }
-            """
-        )
-        guide_card_layout = QVBoxLayout(guide_card)
-        guide_card_layout.setContentsMargins(12, 10, 12, 10)
-        guide_card_layout.setSpacing(6)
-
-        guide_title = QLabel(t("🔑 How to get an ElevenLabs API Key:"), guide_card)
-        guide_title.setStyleSheet("font-weight: 700; color: #8ad7ff; font-size: 13px; background: transparent;")
-        guide_card_layout.addWidget(guide_title)
-
-        guide_text = QLabel(guide_card)
-        guide_text.setStyleSheet("color: #d7e3f4; font-size: 12px; background: transparent;")
-        guide_text.setWordWrap(True)
-        guide_text.setOpenExternalLinks(True)
-        guide_text.setText(
-            t(
-                "1. Visit <a href='https://elevenlabs.io/app/settings/api-keys' style='color: #4da3ff;'>https://elevenlabs.io/app/settings/api-keys</a> and click <b>Create API Key</b>.<br>"
-                "2. When creating a <b>Restricted Key</b>, grant these 4 permissions (or choose <b>Full Access</b>):<br>"
-                "&nbsp;&nbsp;• <b>Text to Speech:</b> <code>Access</code> (generate voice audio)<br>"
-                "&nbsp;&nbsp;• <b>Voices:</b> <code>Read</code> (fetch personal & cloned voices)<br>"
-                "&nbsp;&nbsp;• <b>Voice collection:</b> <code>Read</code> (read Voice Library catalog)<br>"
-                "&nbsp;&nbsp;• <b>User:</b> <code>Access</code> (sync character count & subscription plan)<br>"
-                "3. Paste the API Key above and click <b>🔄 Sync voices from ElevenLabs</b>."
-            )
-        )
-        guide_card_layout.addWidget(guide_text)
-        elevenlabs_settings_layout.addWidget(guide_card)
-
-        elevenlabs_hint = QLabel(t("Enter your API Key from https://elevenlabs.io/app/speech-synthesis. Voices will be loaded automatically when a valid key is provided."), elevenlabs_settings_widget)
-        elevenlabs_hint.setObjectName("helperLabel")
-        elevenlabs_hint.setWordWrap(True)
-        elevenlabs_settings_layout.addWidget(elevenlabs_hint)
-
-        elevenlabs_layout.addWidget(elevenlabs_settings_widget)
-        elevenlabs_layout.addStretch(1)
-        tabs.addTab(elevenlabs_scroll, t("ElevenLabs"))
-
-        # =========================================================================
-        # Tab 4: CapCut TTS Settings
-        # =========================================================================
-        capcut_scroll, capcut_content, capcut_layout = _make_tab_scroll_widget()
-
-        capcut_backend_row = QHBoxLayout()
-        capcut_backend_row.addWidget(QLabel(t("CapCut connection:"), capcut_content))
-        capcut_backend_combo = _make_capcut_backend_combo(capcut_content)
-        capcut_backend_combo.setObjectName("capcut_backend_combo")
-        capcut_backend_row.addWidget(capcut_backend_combo, 1)
-        capcut_layout.addLayout(capcut_backend_row)
-        capcut_stt_backend_combo.currentIndexChanged.connect(capcut_backend_combo.setCurrentIndex)
-        capcut_backend_combo.currentIndexChanged.connect(capcut_stt_backend_combo.setCurrentIndex)
-
-        capcut_backend_hint = QLabel(t("Applies to both STT and TTS. Web uses the current API. PC uses an installed CapCut in the background without opening its interface. Both modes require internet access."), capcut_content)
-        capcut_backend_hint.setWordWrap(True)
-        capcut_backend_hint.setObjectName("helperLabel")
-        capcut_layout.addWidget(capcut_backend_hint)
-
-        capcut_pc_widget = QWidget(capcut_content)
-        capcut_pc_layout = QVBoxLayout(capcut_pc_widget)
-        capcut_pc_layout.setContentsMargins(0, 0, 0, 0)
-        capcut_pc_layout.addWidget(QLabel(t("CapCut PC folder (optional):"), capcut_pc_widget))
-        capcut_pc_row = QHBoxLayout()
-        capcut_pc_path_edit = QLineEdit(capcut_pc_widget)
-        capcut_pc_path_edit.setObjectName("capcut_pc_path_edit")
-        capcut_pc_path_edit.setPlaceholderText(t("Automatically detect the installed CapCut"))
-        capcut_pc_path_edit.setText(str(os.getenv("CAPCUT_PC_PATH") or self.settings.value("capcut_pc_path", "") or ""))
-        capcut_pc_browse = QPushButton(t("Browse..."), capcut_pc_widget)
-        capcut_pc_row.addWidget(capcut_pc_path_edit, 1)
-        capcut_pc_row.addWidget(capcut_pc_browse)
-        capcut_pc_layout.addLayout(capcut_pc_row)
-        capcut_pc_status = QLabel(capcut_pc_widget)
-        capcut_pc_status.setWordWrap(True)
-        capcut_pc_status.setObjectName("helperLabel")
-        capcut_pc_layout.addWidget(capcut_pc_status)
-        capcut_layout.addWidget(capcut_pc_widget)
-
-        def _update_capcut_pc_status():
-            selected_pc = capcut_backend_combo.currentData() == "pc"
-            capcut_pc_widget.setVisible(selected_pc)
-            if not selected_pc:
-                return
-            try:
-                from app.capcut.transport import find_capcut_pc_dll
-                dll = find_capcut_pc_dll(capcut_pc_path_edit.text())
-                capcut_pc_status.setText(t("CapCut PC detected: {path}").format(path=str(dll.parent)))
-            except (OSError, RuntimeError):
-                capcut_pc_status.setText(t("CapCut PC was not found. Install CapCut PC or select its installation folder."))
-
-        def _browse_capcut_pc():
-            folder = QFileDialog.getExistingDirectory(dialog, t("Select CapCut PC folder"), capcut_pc_path_edit.text())
-            if folder:
-                capcut_pc_path_edit.setText(folder)
-
-        capcut_pc_browse.clicked.connect(_browse_capcut_pc)
-        capcut_backend_combo.currentIndexChanged.connect(_update_capcut_pc_status)
-        capcut_pc_path_edit.textChanged.connect(_update_capcut_pc_status)
-        _update_capcut_pc_status()
-
-        capcut_tts_widget = QWidget(capcut_content)
-        capcut_tts_layout = QVBoxLayout(capcut_tts_widget)
-        capcut_tts_layout.setContentsMargins(0, 0, 0, 0)
-        capcut_tts_layout.setSpacing(10)
-
-        capcut_tts_title = QLabel(t("CapCut TTS Settings"), capcut_tts_widget)
-        capcut_tts_title.setObjectName("statusHeadline")
-        capcut_tts_layout.addWidget(capcut_tts_title)
-
-        capcut_tts_batch_row = QHBoxLayout()
-        capcut_tts_batch_label = QLabel(t("TTS Batch size:"), capcut_tts_widget)
-        capcut_tts_batch_combo = QComboBox(capcut_tts_widget)
-        capcut_tts_batch_combo.setObjectName("capcut_tts_batch_combo")
-        for b in ("1", "4", "8", "16", "30", "32", "60"):
-            capcut_tts_batch_combo.addItem(f"{b} line / req" if b == "1" else (f"{b} lines / req" + (" (default)" if b == "30" else "")), b)
-        current_tts_batch = str(os.getenv("CAPCUT_TTS_BATCH_SIZE", self.settings.value("capcut_tts_batch_size", "30"))).strip()
-        idx = capcut_tts_batch_combo.findData(current_tts_batch)
-        capcut_tts_batch_combo.setCurrentIndex(idx if idx >= 0 else capcut_tts_batch_combo.findData("30"))
-        capcut_tts_batch_row.addWidget(capcut_tts_batch_label)
-        capcut_tts_batch_row.addWidget(capcut_tts_batch_combo, 1)
-        capcut_tts_layout.addLayout(capcut_tts_batch_row)
-
-        capcut_tts_workers_row = QHBoxLayout()
-        capcut_tts_workers_label = QLabel(t("TTS Workers:"), capcut_tts_widget)
-        capcut_tts_workers_combo = QComboBox(capcut_tts_widget)
-        capcut_tts_workers_combo.setObjectName("capcut_tts_workers_combo")
-        for w in ("1", "5", "10", "15", "20", "30", "45", "60"):
-            capcut_tts_workers_combo.addItem(f"{w} workers" + (" (default)" if w == "30" else "") if w != "1" else "1 worker", w)
-        current_tts_workers = str(os.getenv("CAPCUT_TTS_WORKERS", self.settings.value("capcut_tts_workers", "30"))).strip()
-        idx = capcut_tts_workers_combo.findData(current_tts_workers)
-        capcut_tts_workers_combo.setCurrentIndex(idx if idx >= 0 else 5)
-        capcut_tts_workers_row.addWidget(capcut_tts_workers_label)
-        capcut_tts_workers_row.addWidget(capcut_tts_workers_combo, 1)
-        capcut_tts_layout.addLayout(capcut_tts_workers_row)
-
-        capcut_hint = QLabel(t("Batching subtitle lines and running concurrent workers speeds up dubbing by 5-10x and reduces HTTP requests."), capcut_tts_widget)
-        capcut_hint.setObjectName("helperLabel")
-        capcut_hint.setWordWrap(True)
-        capcut_tts_layout.addWidget(capcut_hint)
-
-        capcut_layout.addWidget(capcut_tts_widget)
-        capcut_layout.addStretch(1)
-        tabs.addTab(capcut_scroll, t("CapCut"))
-
-        # Hidden Remote API fields for backward-compatible save logic
-        remote_url_edit = QLineEdit(dialog)
-        remote_url_edit.setVisible(False)
-        remote_url_edit.setText(os.getenv("CAPCAP_REMOTE_API_URL", "http://127.0.0.1:8765"))
-        remote_token_edit = QLineEdit(dialog)
-        remote_token_edit.setVisible(False)
-        remote_token_edit.setText(os.getenv("CAPCAP_REMOTE_API_TOKEN", ""))
-
-        def _piper_models_dir() -> str:
-            return models_path("piper")
-
-        def open_voices_folder():
-            voices_dir = _piper_models_dir()
-            os.makedirs(voices_dir, exist_ok=True)
-            open_folder_impl(self, voices_dir)
-
-        # Buttons
-        button_row = QHBoxLayout()
-        button_row.setContentsMargins(8, 4, 8, 4)
-        manage_resources_btn = QPushButton(t("Manage Resources"), dialog)
-        open_voices_folder_btn = QPushButton(t("Open Voices Folder"), dialog)
-        button_row.addWidget(manage_resources_btn)
-        button_row.addWidget(open_voices_folder_btn)
-        button_row.addStretch(1)
-        cancel_btn = QPushButton(t("Cancel"), dialog)
-        save_btn = QPushButton(t("Save"), dialog)
-        save_button_ref.append(save_btn)
-        button_row.addWidget(cancel_btn)
-        button_row.addWidget(save_btn)
-        main_dialog_layout.addLayout(button_row)
-
-        manage_resources_btn.clicked.connect(self.open_resource_manager_dialog)
-        open_voices_folder_btn.clicked.connect(open_voices_folder)
-        cancel_btn.clicked.connect(dialog.reject)
-        save_btn.clicked.connect(dialog.accept)
-        adjust_dialog_size()
-
-        # The subtitle is a top-level overlay above MPV's native surface.
-        # Hide it for this modal dialog so it cannot paint over Settings.
-        subtitle_item = getattr(getattr(self, "video_view", None), "subtitle_item", None)
-        text_overlay = getattr(getattr(self, "video_view", None), "text_overlay", None)
-        subtitle_was_visible = bool(subtitle_item is not None and subtitle_item.isVisible())
-        if subtitle_item is not None:
-            subtitle_item.set_suppressed(True)
-        if text_overlay is not None:
-            text_overlay.set_suppressed(True)
-        dialog_result = dialog.exec()
-        if dialog_result != QDialog.Accepted:
-            if subtitle_item is not None:
-                subtitle_item.set_suppressed(False)
-            if text_overlay is not None:
-                text_overlay.set_suppressed(False)
-            if subtitle_was_visible and not getattr(self, "_preview_video_has_burned_subtitles", False):
-                QTimer.singleShot(0, self.sync_live_subtitle_preview)
-            return
-
-        # Save Logic
-        new_whisper = str(whisper_combo.currentData() or "small").strip().lower()
-        new_engine = str(engine_combo.currentData() or "sensevoice").strip().lower()
-        new_ocr_backend = str(ocr_backend_combo.currentData() or "rapidocr").strip().lower()
-        new_ocr_region = str(region_combo.currentData() or "bottom").strip().lower()
-        new_ocr_sampling_fps = str(sampling_combo.currentData() or "auto").strip().lower()
-        asr_env_updates = persist_asr_filter_settings(
-            self.settings,
-            {
-                "dedup_enabled": dedup_enabled_cb.isChecked(),
-                "dedup_similarity": dedup_threshold_spin.value() / 100.0,
-                "hallucination_filter_enabled": hallucination_filter_cb.isChecked(),
-                "hallucination_silence_threshold": hallucination_threshold_spin.value(),
-            },
-        )
-        new_key = key_edit.text().strip()
-        new_model = model_edit.text().strip()
-        new_provider = str(provider_combo.currentData()).strip()
-        new_base_url = base_url_edit.text().strip()
-
-        self.selected_whisper_model_name = new_whisper
-        self.settings.setValue("default_transcription_engine", new_engine)
-        self.settings.setValue("whisper_model_name", new_whisper)
-        self.settings.setValue("ocr_backend", new_ocr_backend)
-        os.environ["OCR_BACKEND"] = new_ocr_backend
-
-        new_capcut_chunk = str(capcut_chunk_combo.currentData() or "600").strip()
-        new_capcut_stt_workers = str(capcut_stt_workers_combo.currentData() or "5").strip()
-        new_capcut_tts_batch = str(capcut_tts_batch_combo.currentData() or "30").strip()
-        new_capcut_tts_workers = str(capcut_tts_workers_combo.currentData() or "30").strip()
-        new_capcut_backend = str(capcut_backend_combo.currentData() or "web")
-        new_capcut_pc_path = capcut_pc_path_edit.text().strip()
-
-        os.environ["CAPCUT_BACKEND"] = new_capcut_backend
-        os.environ["CAPCUT_PC_PATH"] = new_capcut_pc_path
-        os.environ["CAPCUT_STT_CHUNK_SECONDS"] = new_capcut_chunk
-        os.environ["CAPCUT_STT_WORKERS"] = new_capcut_stt_workers
-        os.environ["CAPCUT_TTS_BATCH_SIZE"] = new_capcut_tts_batch
-        os.environ["CAPCUT_TTS_WORKERS"] = new_capcut_tts_workers
-
-        self.settings.setValue("capcut_stt_chunk_seconds", new_capcut_chunk)
-        self.settings.setValue("capcut_backend", new_capcut_backend)
-        self.settings.setValue("capcut_pc_path", new_capcut_pc_path)
-        self.settings.setValue("capcut_stt_workers", new_capcut_stt_workers)
-        self.settings.setValue("capcut_tts_batch_size", new_capcut_tts_batch)
-        self.settings.setValue("capcut_tts_workers", new_capcut_tts_workers)
-
-        # ElevenLabs settings
-        new_elevenlabs_key = elevenlabs_key_edit.text().strip()
-        new_elevenlabs_model = str(elevenlabs_model_combo.currentData() or "eleven_turbo_v2_5").strip()
-        new_elevenlabs_workers = str(elevenlabs_workers_combo.currentData() or "2").strip()
-        previous_elevenlabs_key = str(os.getenv("ELEVENLABS_API_KEY", "") or "").strip()
-        previous_elevenlabs_model = str(os.getenv("ELEVENLABS_MODEL", "") or "").strip()
-        staged_sync = sync_session.get("result") if isinstance(sync_session, dict) else None
-        if (
-            isinstance(staged_sync, dict)
-            and str(staged_sync.get("api_key", "") or "").strip() == new_elevenlabs_key
-            and isinstance(staged_sync.get("payload"), dict)
-        ):
-            try:
-                try:
-                    from app.engines.elevenlabs_tts import write_elevenlabs_voice_cache
-                except ImportError:
-                    from engines.elevenlabs_tts import write_elevenlabs_voice_cache
-                cache_written = write_elevenlabs_voice_cache(new_elevenlabs_key, staged_sync["payload"])
-                if not cache_written:
-                    self.log("[ElevenLabs] Synced voice cache was rejected; a background refresh will retry after Save.")
-            except Exception as exc:
-                self.log(f"[ElevenLabs] Could not commit the synced voice cache: {exc}")
-        os.environ["ELEVENLABS_API_KEY"] = new_elevenlabs_key
-        os.environ["ELEVENLABS_MODEL"] = new_elevenlabs_model
-        os.environ["ELEVENLABS_TTS_WORKERS"] = new_elevenlabs_workers
-        self.settings.setValue("elevenlabs_api_key", new_elevenlabs_key)
-        self.settings.setValue("elevenlabs_model", new_elevenlabs_model)
-        self.settings.setValue("elevenlabs_tts_workers", new_elevenlabs_workers)
-
-        # Transcription engine settings (apply to all modes)
-        # The subtitle source is project-local.  Do not write it into .env,
-        # otherwise opening another project can inherit a stale OCR/Audio
-        # choice from an earlier session.
-        _engine_updates = {
-            "OCR_BACKEND": new_ocr_backend,
-            "OCR_SUBTITLE_REGION": new_ocr_region,
-            "OCR_SAMPLING_FPS": new_ocr_sampling_fps,
-            "CAPCUT_STT_CHUNK_SECONDS": new_capcut_chunk,
-            "CAPCUT_BACKEND": new_capcut_backend,
-            "CAPCUT_PC_PATH": new_capcut_pc_path,
-            "CAPCUT_STT_WORKERS": new_capcut_stt_workers,
-            "CAPCUT_TTS_BATCH_SIZE": new_capcut_tts_batch,
-            "CAPCUT_TTS_WORKERS": new_capcut_tts_workers,
-            "ELEVENLABS_API_KEY": new_elevenlabs_key,
-            "ELEVENLABS_MODEL": new_elevenlabs_model,
-            "ELEVENLABS_TTS_WORKERS": new_elevenlabs_workers,
-        }
-        
-        # Write back to .env
-        env_lines = []
-        if os.path.exists(".env"):
-            with open(".env", "r", encoding="utf-8") as f:
-                env_lines = f.readlines()
-        
-        if remote_mode:
-            updates = {
-                "CAPCAP_REMOTE_API_URL": remote_url_edit.text().strip() or "http://127.0.0.1:8765",
-                "CAPCAP_REMOTE_API_TOKEN": remote_token_edit.text().strip(),
-            }
-        else:
-            new_preset = str(translation_preset_combo.currentData() or "general_default").strip()
-            new_browser_platform = str(browser_platform_combo.currentData() or "gemini").strip().lower()
-            new_browser_temp_chat = "1" if browser_temp_chat_cb.isChecked() else "0"
-            new_browser_workers = browser_workers_combo.currentData() or "1"
-            self.settings.setValue("browser_ai_platform", new_browser_platform)
-            self.settings.setValue("browser_ai_temp_chat", new_browser_temp_chat)
-            self.settings.setValue("browser_ai_workers", new_browser_workers)
-            os.environ["CAPCAP_BROWSER_AI_PLATFORM"] = new_browser_platform
-            os.environ["CAPCAP_BROWSER_AI_TEMP_CHAT"] = new_browser_temp_chat
-            os.environ["CAPCAP_BROWSER_AI_WORKERS"] = new_browser_workers
-            self.settings.setValue("translation_provider", new_provider)
-            self.settings.setValue("translation_preset_id", new_preset)
-            os.environ["OPENAI_PROVIDER"] = new_provider
-            os.environ["AI_POLISHER_PROVIDER"] = new_provider
-            if new_provider in ("google", "bing"):
-                updates = {
-                    "AI_POLISHER_PROVIDER": new_provider,
-                    "OPENAI_PROVIDER": new_provider,
-                    "CAPCAP_TRANSLATION_PRESET_ID": new_preset,
-                }
-            elif new_provider == "browser_ai":
-                updates = {
-                    "AI_POLISHER_PROVIDER": "browser_ai",
-                    "OPENAI_PROVIDER": "browser_ai",
-                    "CAPCAP_BROWSER_AI_PLATFORM": new_browser_platform,
-                    "CAPCAP_BROWSER_AI_TEMP_CHAT": new_browser_temp_chat,
-                    "CAPCAP_BROWSER_AI_WORKERS": new_browser_workers,
-                    "CAPCAP_TRANSLATION_PRESET_ID": new_preset,
-                }
-            elif new_provider == "google_ai_studio":
-                self.settings.setValue("google_ai_studio_api_key", new_key)
-                self.settings.setValue("google_ai_studio_model", new_model or "gemini-3.7-flash")
-                self.settings.setValue("google_ai_studio_base_url", new_base_url or "https://generativelanguage.googleapis.com/v1beta/openai/")
-                updates = {
-                    "AI_POLISHER_PROVIDER": "google_ai_studio",
-                    "OPENAI_PROVIDER": "google_ai_studio",
-                    "GOOGLE_AI_STUDIO_API_KEY": new_key,
-                    "GOOGLE_AI_STUDIO_MODEL": new_model or "gemini-3.7-flash",
-                    "GOOGLE_AI_STUDIO_BASE_URL": new_base_url or "https://generativelanguage.googleapis.com/v1beta/openai/",
-                    "CAPCAP_TRANSLATION_PRESET_ID": new_preset,
-                }
-            elif new_provider == "ollama":
-                self.settings.setValue("ollama_model", new_model)
-                self.settings.setValue("ollama_base_url", new_base_url or "http://localhost:11434/v1")
-                updates = {
-                    "AI_POLISHER_PROVIDER": "ollama",
-                    "OPENAI_PROVIDER": "ollama",
-                    "OPENAI_API_KEY": "ollama",
-                    "OPENAI_MODEL": new_model,
-                    "OPENAI_BASE_URL": new_base_url or "http://localhost:11434/v1",
-                    "CAPCAP_TRANSLATION_PRESET_ID": new_preset,
-                }
-            else:
-                self.settings.setValue("openai_api_key", new_key)
-                self.settings.setValue("openai_model", new_model or "gpt-4o-mini")
-                self.settings.setValue("openai_base_url", new_base_url or "https://api.openai.com/v1/")
-                updates = {
-                    "AI_POLISHER_PROVIDER": "openai",
-                    "OPENAI_PROVIDER": "openai",
-                    "OPENAI_API_KEY": new_key,
-                    "OPENAI_MODEL": new_model or "gpt-4o-mini",
-                    "OPENAI_BASE_URL": new_base_url or "https://api.openai.com/v1/",
-                    "CAPCAP_TRANSLATION_PRESET_ID": new_preset,
-                }
-            new_auto_context = "1" if auto_context_cb.isChecked() else "0"
-            self.settings.setValue("auto_translation_context", new_auto_context)
-            os.environ["CAPCAP_AUTO_TRANSLATION_CONTEXT"] = new_auto_context
-            updates["CAPCAP_AUTO_TRANSLATION_CONTEXT"] = new_auto_context
-        
-        updates.update(_engine_updates)
-        updates.update(asr_env_updates)
-
-        new_env_lines = []
-        handled_keys = set()
-        for line in env_lines:
-            match = re.match(r"^([^=]+)=.*", line)
-            if match:
-                k = match.group(1).strip()
-                if k == "TRANSCRIPTION_ENGINE":
-                    # Legacy global cache: source selection now belongs to
-                    # the active project and must not survive here.
-                    continue
-                if k in updates:
-                    new_env_lines.append(f"{k}={updates[k]}\n")
-                    handled_keys.add(k)
-                    continue
-            clean_line = line if line.endswith("\n") else f"{line}\n"
-            new_env_lines.append(clean_line)
-
-        # Ensure the last line ends with a newline before appending new keys
-        if new_env_lines and not new_env_lines[-1].endswith("\n"):
-            new_env_lines[-1] += "\n"
-
-        for k, v in updates.items():
-            if k not in handled_keys:
-                new_env_lines.append(f"{k}={v}\n")
-
-        with open(".env", "w", encoding="utf-8") as f:
-            f.writelines(new_env_lines)
-            
-        # Update os.environ so it takes effect immediately in this session
-        for k, v in updates.items():
-            os.environ[k] = v
-
-        if previous_elevenlabs_key != new_elevenlabs_key or previous_elevenlabs_model != new_elevenlabs_model:
-            self._voiceover_force_refresh = True
-        self.load_voice_preview_catalog()
-
-        self.set_project_transcription_engine(new_engine)
-        self.save_user_settings()
-        self._update_ocr_overlay()
-        QMessageBox.information(self, t("Success"), t("Settings saved and updated!"))
-        if subtitle_item is not None:
-            subtitle_item.set_suppressed(False)
-        if text_overlay is not None:
-            text_overlay.set_suppressed(False)
-        if subtitle_was_visible and not getattr(self, "_preview_video_has_burned_subtitles", False):
-            QTimer.singleShot(0, self.sync_live_subtitle_preview)
+        show_model_settings_dialog(self, remote_mode=is_remote_profile())
 
     def apply_edited_translation(self, show_message=True, force_apply=True, provider=None):
         result = self.subtitle_controller.apply_edited_translation(show_message=show_message, force_apply=force_apply, provider=provider)
         if result:
-            self.refresh_auto_keyword_highlights()
             self.sync_segment_editor_rows()
             return result
 
     def open_feedback_dialog(self):
-        """Open the Feedback & Bug Report dialog."""
-        from PySide6.QtGui import QDesktopServices
-        from PySide6.QtCore import QUrl
-        from runtime_paths import workspace_root
-
-        try:
-            dialog = QDialog(self)
-        except (RuntimeError, TypeError):
-            dialog = QDialog()
-        if hasattr(self, "light_window_icon") and self.light_window_icon and not self.light_window_icon.isNull():
-            dialog.setWindowIcon(self.light_window_icon)
-        dialog.setWindowTitle(t("Feedback & Bug Report"))
-        dialog.setModal(True)
-        dialog.setMinimumWidth(580)
-        dialog.setStyleSheet(
-            """
-            QDialog {
-                background-color: #0f1724;
-            }
-            QLabel {
-                color: #d7e3f4;
-                background: transparent;
-            }
-            QLabel#statusHeadline {
-                color: #f8fbff;
-                font-size: 16px;
-                font-weight: 700;
-            }
-            QLabel#sectionTitle {
-                color: #60a5fa;
-                font-size: 14px;
-                font-weight: 600;
-            }
-            QLabel#helperLabel {
-                color: #9fb3ca;
-                font-size: 12px;
-                line-height: 1.5;
-            }
-            QFrame[frameClass="feedbackCard"] {
-                background-color: #132033;
-                border: 1px solid #243b55;
-                border-radius: 10px;
-            }
-            QPushButton {
-                background-color: #22344d;
-                color: #f8fbff;
-                border: 1px solid #34506f;
-                border-radius: 8px;
-                padding: 8px 14px;
-                font-weight: 600;
-            }
-            QPushButton:hover {
-                background-color: #2a4160;
-                border-color: #4a729e;
-            }
-            QPushButton:pressed {
-                background-color: #1b2a3d;
-            }
-            QPushButton#primaryActionBtn {
-                background-color: #2563eb;
-                border-color: #3b82f6;
-            }
-            QPushButton#primaryActionBtn:hover {
-                background-color: #1d4ed8;
-            }
-            """
-        )
-        layout = QVBoxLayout(dialog)
-        layout.setContentsMargins(20, 20, 20, 20)
-        layout.setSpacing(14)
-
-        # Header title
-        title_label = QLabel(t("💬 Feedback & Support"), dialog)
-        title_label.setObjectName("statusHeadline")
-        layout.addWidget(title_label)
-
-        # Card 1: Báo lỗi & Gửi log (Bug Report)
-        bug_card = QFrame(dialog)
-        bug_card.setProperty("frameClass", "feedbackCard")
-        bug_card_layout = QVBoxLayout(bug_card)
-        bug_card_layout.setContentsMargins(14, 14, 14, 14)
-        bug_card_layout.setSpacing(10)
-
-        bug_title = QLabel(t("🐛 Bug Report"), bug_card)
-        bug_title.setObjectName("sectionTitle")
-        bug_card_layout.addWidget(bug_title)
-
-        log_dir = os.path.join(workspace_root(), "temp")
-
-        bug_text = QLabel(
-            t(
-                "When encountering an issue, please:<br>"
-                "• Get the log file at: <b style='color: #f8fbff;'>CapCap\\temp\\capcap_runtime.log</b><br>"
-                "&nbsp;&nbsp;&nbsp;<i>(or click <b style='color: #f8fbff;'>Export Log</b> in the <b style='color: #f8fbff;'>Advanced</b> tab)</i><br>"
-                "• Take a screenshot of the error<br>"
-                "• Post a description along with the screenshot and log to GitHub Discussions:"
-            ),
-            bug_card,
-        )
-        bug_text.setTextFormat(Qt.RichText)
-        bug_text.setObjectName("helperLabel")
-        bug_text.setWordWrap(True)
-        bug_card_layout.addWidget(bug_text)
-
-        link_disc = QLabel(
-            '<a style="color: #60a5fa; text-decoration: underline;" href="https://github.com/notepower2k1/CapCap/discussions">https://github.com/notepower2k1/CapCap/discussions</a>',
-            bug_card,
-        )
-        link_disc.setOpenExternalLinks(True)
-        bug_card_layout.addWidget(link_disc)
-
-        bug_btn_row = QHBoxLayout()
-        bug_btn_row.setSpacing(10)
-        export_log_btn = QPushButton(t("💾 Export Log File"), bug_card)
-        open_log_btn = QPushButton(t("📂 Open Log Folder (temp)"), bug_card)
-        open_disc_btn = QPushButton(t("🌐 Open GitHub Discussions"), bug_card)
-        open_disc_btn.setObjectName("primaryActionBtn")
-
-        def _open_log_folder():
-            target_dir = log_dir
-            if hasattr(self, "workspace_root") and os.path.exists(os.path.join(self.workspace_root, "temp", "capcap_runtime.log")):
-                target_dir = os.path.join(self.workspace_root, "temp")
-            os.makedirs(target_dir, exist_ok=True)
-            QDesktopServices.openUrl(QUrl.fromLocalFile(target_dir))
-
-        def _open_discussions():
-            QDesktopServices.openUrl(QUrl("https://github.com/notepower2k1/CapCap/discussions"))
-
-        export_log_btn.clicked.connect(self.export_runtime_logs)
-        open_log_btn.clicked.connect(_open_log_folder)
-        open_disc_btn.clicked.connect(_open_discussions)
-        bug_btn_row.addWidget(export_log_btn)
-        bug_btn_row.addWidget(open_log_btn)
-        bug_btn_row.addWidget(open_disc_btn)
-        bug_btn_row.addStretch()
-        bug_card_layout.addLayout(bug_btn_row)
-
-        layout.addWidget(bug_card)
-
-        # Card 2: Đề xuất chức năng mới (Feature Request)
-        feat_card = QFrame(dialog)
-        feat_card.setProperty("frameClass", "feedbackCard")
-        feat_card_layout = QVBoxLayout(feat_card)
-        feat_card_layout.setContentsMargins(14, 14, 14, 14)
-        feat_card_layout.setSpacing(10)
-
-        feat_title = QLabel(t("💡 Feature Request"), feat_card)
-        feat_title.setObjectName("sectionTitle")
-        feat_card_layout.addWidget(feat_title)
-
-        feat_text = QLabel(
-            t("Have an idea or want to request a new feature for CapCap? Create an issue on GitHub:"),
-            feat_card,
-        )
-        feat_text.setTextFormat(Qt.RichText)
-        feat_text.setObjectName("helperLabel")
-        feat_text.setWordWrap(True)
-        feat_card_layout.addWidget(feat_text)
-
-        link_issues = QLabel(
-            '<a style="color: #60a5fa; text-decoration: underline;" href="https://github.com/notepower2k1/CapCap/issues">https://github.com/notepower2k1/CapCap/issues</a>',
-            feat_card,
-        )
-        link_issues.setOpenExternalLinks(True)
-        feat_card_layout.addWidget(link_issues)
-
-        feat_btn_row = QHBoxLayout()
-        open_issues_btn = QPushButton(t("🚀 Open GitHub Issues"), feat_card)
-
-        def _open_issues():
-            QDesktopServices.openUrl(QUrl("https://github.com/notepower2k1/CapCap/issues"))
-
-        open_issues_btn.clicked.connect(_open_issues)
-        feat_btn_row.addWidget(open_issues_btn)
-        feat_btn_row.addStretch()
-        feat_card_layout.addLayout(feat_btn_row)
-
-        layout.addWidget(feat_card)
-
-        # Bottom close button
-        bottom_row = QHBoxLayout()
-        bottom_row.addStretch()
-        close_btn = QPushButton(t("Close"), dialog)
-        close_btn.clicked.connect(dialog.accept)
-        bottom_row.addWidget(close_btn)
-        layout.addLayout(bottom_row)
-
-        dialog.exec()
+        show_feedback_dialog(self)
 
     def open_subtitle_editor(self):
         """Open the staged, bulk translated-subtitle editor.
@@ -18431,7 +15878,6 @@ class VideoTranslatorGUI(QMainWindow):
         self._single_line_split_cache = None
         self._voiceover_force_refresh = bool(changed_count or deleted_count)
         self._sync_hidden_translated_text_from_segments()
-        self.refresh_auto_keyword_highlights(force=True)
         self.apply_segments_to_timeline()
         self._invalidate_dubbed_output_after_subtitle_edit()
         self.persist_current_timeline_project_data()
@@ -18683,6 +16129,14 @@ class VideoTranslatorGUI(QMainWindow):
             self.get_source_language_code(),
             target_language=self.get_target_language_code(),
         )
+        from services.reading_rhythm import prefers_reading_rhythm
+        if prefers_reading_rhythm(timing_sync_mode):
+            self.voice_thread.reading_rhythm_options = {
+                "subtitles": [dict(row) for row in (self.current_translated_segments or self.current_segments)],
+                "source_path": self._resolve_preview_original_video_path(),
+                "warps": list(self.video_time_warps),
+                "auto_extend": self.voice_rhythm_extend_cb.isChecked(),
+            }
         self.voice_thread.progress.connect(self._on_voiceover_progress)
         self.voice_thread.finished.connect(self.on_voiceover_finished)
         self.voice_thread.start()
@@ -18774,6 +16228,9 @@ class VideoTranslatorGUI(QMainWindow):
             self.voiceover_btn.setText(t("Generate Voice / Mix"))
         self.progress_bar.setValue(100)
 
+        completed_worker = getattr(self, "voice_thread", None)
+        rhythm_fit = getattr(completed_worker, "reading_rhythm_fit", None)
+
         if error:
             self._voiceover_force_refresh = False
             self._pending_voice_signature = ""
@@ -18787,8 +16244,12 @@ class VideoTranslatorGUI(QMainWindow):
 
         if hasattr(self, "audio_tab_btn"):
             self.audio_tab_btn.setEnabled(True)
+        if rhythm_fit is not None:
+            self._apply_reading_rhythm_fit(rhythm_fit)
 
         if voice_track and os.path.exists(voice_track):
+            if self.current_project_state is not None:
+                self.current_project_state.set_setting("character_voice_dirty_cues", [])
             self.last_voice_vi_path = voice_track
             self.processed_artifacts["voice_vi"] = voice_track
             self.update_project_artifact("voice_vi", voice_track)
@@ -18798,9 +16259,18 @@ class VideoTranslatorGUI(QMainWindow):
             self.processed_artifacts["mixed_vi"] = mixed
             self.update_project_artifact("mixed_vi", mixed)
             self.update_project_step("mix_audio", "done")
-        elif self._music_audio_tracks():
-            self.update_project_step("mix_audio", "skipped")
-        if self._apply_generated_tts_texts(voice_segments):
+        else:
+            if voice_track and os.path.isfile(voice_track) and (self.last_mixed_vi_path or self.processed_artifacts.get("mixed_vi")):
+                self.last_mixed_vi_path = ""
+                self.processed_artifacts.pop("mixed_vi", None)
+                state = self.current_project_state
+                if state and state.artifacts.get("mixed_vi"):
+                    self.project_service.update_artifact(state, "mixed_vi", "")
+            if self._music_audio_tracks():
+                self.update_project_step("mix_audio", "skipped")
+        if rhythm_fit is None:
+            self._apply_generated_tts_texts(voice_segments)
+        if rhythm_fit is not None or voice_segments:
             self._single_line_split_cache = None
             self.current_translated_segment_models = self._dict_segments_to_models(self.current_translated_segments, translated=True)
             self._sync_hidden_translated_text_from_segments()
@@ -18822,7 +16292,6 @@ class VideoTranslatorGUI(QMainWindow):
             self.schedule_live_subtitle_preview_refresh()
             self.sync_segment_editor_rows()
         if self.current_project_state:
-            completed_worker = getattr(self, "voice_thread", None)
             voice_signature = self.build_current_voice_signature(
                 segments=self._get_voiceover_segments(),
                 background_path=self.resolve_background_audio_path(),
@@ -18853,12 +16322,38 @@ class VideoTranslatorGUI(QMainWindow):
         self.refresh_ui_state()
         self.sync_preview_audio_track_to_output(apply_to_player=True, force=True)
 
+        rhythm_summary = ""
+        if rhythm_fit is not None:
+            rhythm_summary = t("Reading rhythm: video extended by {seconds:.2f}s. Lines still overflowing: {count}.",
+                               seconds=rhythm_fit.added_seconds, count=rhythm_fit.unresolved)
+            self.log(rhythm_summary)
+            self.statusBar().showMessage(rhythm_summary, 10000)
         if not getattr(self, "_pipeline_active", False) and not pipeline_advanced:
             QMessageBox.information(
                 self,
                 t("Success"),
-                t("AI Voiceover generation finished successfully!\n\nThe new voice track is loaded and ready on the timeline."),
+                t("AI Voiceover generation finished successfully!\n\nThe new voice track is loaded and ready on the timeline.")
+                + (f"\n\n{rhythm_summary}" if rhythm_summary else ""),
             )
+
+    def _apply_reading_rhythm_fit(self, fit):
+        from services.reading_rhythm import shift_source_subtitles
+        from services.time_warp_service import TimeWarpService
+
+        if self.current_translated_segments:
+            self.current_translated_segments = fit.subtitles
+            if fit.shifts:
+                shift_source_subtitles(self.current_segments, fit)
+        else:
+            self.current_segments = fit.subtitles
+        if fit.shifts:
+            self.video_time_warps = fit.warps
+            self.media_player.set_time_warps(fit.warps)
+            self.timeline.set_video_time_warps(fit.warps)
+            for point, extra in fit.shifts:
+                TimeWarpService.ripple_shift_timeline_layers(self.timeline._timeline, point, extra)
+            if self.current_segments:
+                self.transcript_text.setText(self.format_to_srt(self.current_segments))
 
     def preview_video(self):
         self.preview_controller.preview_video()
@@ -18868,6 +16363,8 @@ class VideoTranslatorGUI(QMainWindow):
 
     def smart_generate(self):
         if getattr(self, "_pipeline_active", False):
+            return
+        if getattr(getattr(self, "character_controller", None), "busy", False) is True:
             return
         has_subtitles = bool(self.current_segments)
         has_translated = bool(self.current_translated_segments and self.translated_text.toPlainText().strip())
@@ -18914,7 +16411,7 @@ class VideoTranslatorGUI(QMainWindow):
         self._voiceover_force_refresh = True
         self.run_voiceover()
 
-    def run_pipeline_to_stage(self, target_stage: str):
+    def run_pipeline_to_stage(self, target_stage: str, *, on_translation_success=None):
         target_stage = str(target_stage or "full").strip().lower()
         if target_stage not in {"transcript", "translate", "tts"}:
             self.run_all_pipeline()
@@ -18943,7 +16440,10 @@ class VideoTranslatorGUI(QMainWindow):
             if not self.transcript_text.toPlainText().strip() and self.current_segments:
                 self.transcript_text.setText(self.format_to_srt(self.current_segments))
             self.log("[Pipeline] Translate requested; using the completed transcript only.")
-            self.run_translation()
+            if on_translation_success is None:
+                self.run_translation()
+            else:
+                self.run_translation(on_success=on_translation_success)
             return
         if target_stage == "tts" and not has_translation:
             QMessageBox.information(self, t("Step-by-Step"), t("Complete Translate before running Generate Voice / TTS."))
@@ -18964,30 +16464,81 @@ class VideoTranslatorGUI(QMainWindow):
             return
         self.pipeline_controller.run_all_pipeline(target_stage=target_stage)
 
+    def use_original_subtitles(self):
+        translation = getattr(self, "translation_thread", None)
+        if not self.current_segments or (translation is not None and translation.isRunning()):
+            return
+        self.persist_current_timeline_project_data()
+        state = self.current_project_state
+        if state is None:
+            return
+        state.set_setting("use_original_subtitles", True)
+        state.set_step_status("translate_raw", "skipped")
+        state.set_step_status("refine_translation", "skipped")
+        mark_tts_skipped(state)
+        self.project_service.save_project(state)
+        self._single_line_split_cache = None
+        self.load_project_context(state)
+        self.sync_preview_audio_track_to_output(force=True)
+        self.refresh_ui_state()
+
     def skip_tts_stage(self):
-        """Explicitly finish the optional TTS phase after translation."""
+        """Keep the original audio for playback and export."""
         has_translation = bool(self.current_translated_segments or self.translated_text.toPlainText().strip())
-        if not has_translation:
+        has_original = bool(self.current_segments) and uses_original_subtitles(self.current_project_state)
+        if not (has_translation or has_original):
             QMessageBox.information(self, t("Skip TTS"), t("Complete Translate before skipping Generate Voice / TTS."))
             return
         state = self.ensure_current_project()
         if state is not None:
-            state.set_setting("tts_skipped", True)
-            state.set_step_status("generate_tts", "skipped")
-            state.set_step_status("mix_audio", "skipped")
+            mark_tts_skipped(state)
             self.project_service.save_project(state)
         self._voiceover_force_refresh = True
-        self.log("[Pipeline] Generate Voice / TTS skipped. The translated subtitle video is ready to export.")
+        self.log("[Pipeline] Generate Voice / TTS skipped. Subtitles can be exported with original audio.")
+        self.sync_preview_audio_track_to_output(force=True)
         self.refresh_ui_state()
 
-    def run_all_pipeline(self):
+    def choose_pipeline_steps(self):
+        from widgets.pipeline_steps_dialog import PipelineStepsDialog
+
+        translation = getattr(self, "translation_thread", None)
+        if self._pipeline_active or (translation is not None and translation.isRunning()):
+            return
+        dialog = PipelineStepsDialog(
+            self,
+            has_transcript=bool(self.current_segments or self.transcript_text.toPlainText().strip()),
+            has_translation=self._translation_phase_complete(),
+            same_language=self.get_source_language_code() == self.get_target_language_code(),
+            supports_voice=self.get_output_mode_key() in ("voice", "both"),
+        )
+        accepted = dialog.exec() == QDialog.Accepted
+        transcribe = dialog.transcript.isChecked()
+        translate = dialog.translate.isChecked()
+        voice = dialog.voice.isChecked()
+        dialog.deleteLater()
+        if not accepted:
+            return
+        if transcribe:
+            stage = "full" if voice else "translate" if translate else "transcript"
+            self.run_all_pipeline(target_stage=stage, force_transcription=True)
+        elif translate:
+            self.run_pipeline_to_stage(
+                "translate", on_translation_success=self._start_selected_voice if voice else self.skip_tts_stage,
+            )
+        elif voice:
+            self._start_selected_voice()
+
+    def _start_selected_voice(self):
+        self.run_pipeline_to_stage("tts")
+
+    def run_all_pipeline(self, *, target_stage="full", force_transcription=False):
         if getattr(self,"performance_mode",False) or (self.current_project_state and self.current_project_state.settings.get("processing_profile")):
             self.save_processing_profile()
         mode = self.get_output_mode_key()
-        include_voice = mode in ("voice", "both")
+        include_voice = target_stage == "full" and mode in ("voice", "both")
         is_ocr = self.get_transcription_engine() == "ocr"
         state = getattr(self, "current_project_state", None)
-        imported = bool(state and state.settings.get("transcript_imported", False))
+        imported = bool(not force_transcription and state and state.settings.get("transcript_imported", False))
         if not self.ensure_required_resources(
             "Generate",
             include_whisper=not is_ocr and not imported,
@@ -18996,7 +16547,10 @@ class VideoTranslatorGUI(QMainWindow):
             validate_pipeline_runtime=True,
         ):
             return
-        self.pipeline_controller.run_all_pipeline(target_stage="full")
+        if force_transcription:
+            self.pipeline_controller.run_all_pipeline(target_stage=target_stage, force_transcription=True)
+        else:
+            self.pipeline_controller.run_all_pipeline(target_stage=target_stage)
 
     def on_prepare_workflow_finished(self, project_state_path, error):
         self.pipeline_controller.on_prepare_workflow_finished(project_state_path, error)
@@ -19053,6 +16607,11 @@ class VideoTranslatorGUI(QMainWindow):
 
     def _reset_project_runtime_state(self) -> None:
         self._is_cleaning_or_resetting = True
+        self._project_media_request = None
+        self._project_audio_switching = True
+        refresh_timer = getattr(self, "_music_preview_refresh_timer", None)
+        if refresh_timer is not None:
+            refresh_timer.stop()
         persist_timer = getattr(self, "_timeline_persist_timer", None)
         if persist_timer is not None:
             persist_timer.stop()
@@ -19170,6 +16729,8 @@ class VideoTranslatorGUI(QMainWindow):
         self._pending_blur_state_persist = False
         from PySide6.QtWidgets import QApplication
         QApplication.processEvents()
+        if self._project_media_request is None:
+            self._project_audio_switching = False
 
     def _has_cleanable_project_data(self) -> bool:
         project_root = str(getattr(getattr(self, "current_project_state", None), "project_root", "") or "").strip()
@@ -19472,6 +17033,9 @@ class VideoTranslatorGUI(QMainWindow):
         QTimer.singleShot(50, lambda: _relaunch_launcher(existing_window=self))
 
     def _terminate_workers(self, close_media: bool = True):
+        summary = getattr(self, "video_summary_controller", None)
+        if summary is not None:
+            summary.clear_project()
         presentation = getattr(self, "subtitle_presentation_controller", None)
         if presentation is not None:
             if presentation.timer.isActive():
@@ -19539,6 +17103,7 @@ class VideoTranslatorGUI(QMainWindow):
             "_secondary_subtitle_worker",
             "rewrite_translation_thread",
             "prepare_workflow_thread",
+            "character_analysis_thread",
             "export_thread",
             "quick_preview_thread",
             "frame_preview_thread",
@@ -19784,27 +17349,58 @@ class VideoTranslatorGUI(QMainWindow):
         if editor_busy():
             QMessageBox.information(self,t("Processing"),t("A video is being processed. Wait or stop it before opening an editor."))
             return
-        candidate = os.path.join(self.project_service.projects_root,self.project_service._build_project_id(video_path),"project.json")
-        if os.path.isfile(candidate):
-            saved_state = self.project_service.load_project(candidate)
-            profile = saved_state.settings.get("processing_profile")
-            if profile:
-                self._run_deferred_startup_stage1()
-                self._run_deferred_startup_stage2()
-                from utils.performance_config import restore
-                self._is_cleaning_or_resetting = True
-                restore(self,profile,refresh=False)
+        summary = getattr(self, "video_summary_controller", None)
+        if summary is not None:
+            summary.clear_project()
+        media_request = object()
+        self._project_media_request = media_request
+        self._project_audio_switching = True
+        source_path = os.path.abspath(video_path)
 
-        LauncherWindow.add_recent(getattr(self, "settings", None), video_path)
-        self.show_loading_overlay(video_path)
+        def is_current_media_request():
+            return self._project_media_request is media_request and self._current_video_path == source_path
 
         try:
-            self._current_video_path = os.path.abspath(video_path)
+            self._is_cleaning_or_resetting = True
+            refresh_timer = getattr(self, "_music_preview_refresh_timer", None)
+            if refresh_timer is not None:
+                refresh_timer.stop()
+            self.current_project_state = None
+            self.processed_artifacts = {}
+            self.last_extracted_audio = ""
+            self.last_vocals_path = ""
+            self.last_music_path = ""
+            self.last_voice_vi_path = ""
+            self.last_mixed_vi_path = ""
+            self.last_preview_video_path = ""
+            for name in ("audio_source_edit", "mixed_audio_edit", "bg_music_edit"):
+                editor = getattr(self, name, None)
+                if editor is not None:
+                    editor.clear()
+            if self.media_player is not None:
+                self.media_player.setSource(QUrl())
+
+            candidate = os.path.join(self.project_service.projects_root,
+                self.project_service._build_project_id(video_path), "project.json")
+            if os.path.isfile(candidate):
+                saved_state = self.project_service.load_project(candidate)
+                profile = saved_state.settings.get("processing_profile")
+                if profile:
+                    self._run_deferred_startup_stage1()
+                    self._run_deferred_startup_stage2()
+                    from utils.performance_config import restore
+                    restore(self, profile, refresh=False)
+            if self._project_media_request is not media_request:
+                return
+            LauncherWindow.add_recent(getattr(self, "settings", None), video_path)
+            self.show_loading_overlay(video_path)
+            if self._project_media_request is not media_request:
+                return
+            self._current_video_path = source_path
             self.video_path_edit.setText(video_path)
             self.update_project_header()
 
             # 1. Reset state, editor texts, caches, and timeline state
-            self._is_cleaning_or_resetting = True
             persist_timer = getattr(self, "_timeline_persist_timer", None)
             if persist_timer is not None:
                 persist_timer.stop()
@@ -19881,7 +17477,7 @@ class VideoTranslatorGUI(QMainWindow):
             if os.path.isfile(candidate):
                 try:
                     imported_state = self.project_service.load_project(candidate)
-                    if imported_state.settings.get("resource_package_imported"):
+                    if imported_state.settings.get("resource_package_imported") or imported_state.settings.get("recap_project"):
                         from controllers.resource_export_controller import restore_imported_project_languages
                         restore_imported_project_languages(self, imported_state)
                 except Exception as exc:
@@ -19890,6 +17486,8 @@ class VideoTranslatorGUI(QMainWindow):
             self.current_project_state.set_setting("ui_work_mode","performance" if getattr(self,"performance_mode",False) else "quality")
             self.project_service.save_project(self.current_project_state)
             self.load_project_context(self.current_project_state)
+            if not is_current_media_request():
+                return
             if self.current_project_state.settings.get("processing_profile"):
                 from utils.performance_config import restore
                 restore(self,self.current_project_state.settings["processing_profile"])
@@ -19934,6 +17532,7 @@ class VideoTranslatorGUI(QMainWindow):
             self.prepare_initial_editor_layout()
 
             if getattr(self,"performance_mode",False):
+                self._project_audio_switching = False
                 self.show()
                 self.raise_()
                 self.hide_loading_overlay(fade=False)
@@ -19968,12 +17567,17 @@ class VideoTranslatorGUI(QMainWindow):
             # 6. Defer media backend loading slightly so the entire UI paints first on screen
             # before MPV initializes and renders into the settled video canvas
             def _deferred_load_media():
+                if not is_current_media_request():
+                    return
                 try:
                     if hasattr(self, "_set_default_preview_timeline_sizes"):
                         self._set_default_preview_timeline_sizes()
                     if not getattr(self, '_media_backend_ready', False):
                         self.ensure_media_backend_ready()
+                    if not is_current_media_request():
+                        return
                     self.media_player.setSource(QUrl.fromLocalFile(video_path))
+                    self._project_audio_switching = False
                     if hasattr(self, "refresh_video_dimensions"):
                         self.refresh_video_dimensions(video_path)
                     if hasattr(self, "sync_preview_audio_track_to_output"):
@@ -19982,41 +17586,50 @@ class VideoTranslatorGUI(QMainWindow):
                         self._sync_preview_framing_to_player()
                 except Exception as exc:
                     print(f"[Preview] Deferred media load error: {exc}")
-                finally:
-                    def _show_loaded_preview():
-                        if (
-                            getattr(self, "_project_loading_in_progress", False)
-                            or not self.isVisible()
-                            or self._current_video_path != os.path.abspath(video_path)
-                        ):
-                            return
-                        if hasattr(self, "video_view") and hasattr(self.video_view, "video_surface") and self.video_view.video_surface is not None:
-                            try:
-                                self.video_view.video_surface.show()
-                            except Exception:
-                                pass
-                        layout = getattr(self, 'video_layout_controller', None)
-                        if layout is not None and layout.current():
-                            layout.refresh()
-                        if hasattr(self, "sync_live_subtitle_preview"):
-                            self.sync_live_subtitle_preview()
-                        if hasattr(self, "media_player") and not self.media_player.is_playing():
-                            self._show_subtitle_drag_layer()
-                        self._timed_layer_preview_signature = None
-                        if hasattr(self, "refresh_timed_layer_preview"):
-                            self.refresh_timed_layer_preview()
-                        self._select_video_layer_for_inspector()
-                    def _on_overlay_dismissed():
-                        if not self.isVisible() or self._current_video_path != os.path.abspath(video_path):
-                            return
-                        self.hide_loading_overlay(fade=False)
-                        # Let Qt repaint the editor before revealing MPV's native child window.
-                        QTimer.singleShot(100, _show_loaded_preview)
-                    QTimer.singleShot(150, _on_overlay_dismissed)
+
+                if not is_current_media_request():
+                    return
+                self._project_audio_switching = False
+
+                def _show_loaded_preview():
+                    if (
+                        getattr(self, "_project_loading_in_progress", False)
+                        or not self.isVisible()
+                        or not is_current_media_request()
+                    ):
+                        return
+                    if hasattr(self, "video_view") and hasattr(self.video_view, "video_surface") and self.video_view.video_surface is not None:
+                        try:
+                            self.video_view.video_surface.show()
+                        except Exception:
+                            pass
+                    layout = getattr(self, 'video_layout_controller', None)
+                    if layout is not None and layout.current():
+                        layout.refresh()
+                    if hasattr(self, "sync_live_subtitle_preview"):
+                        self.sync_live_subtitle_preview()
+                    if hasattr(self, "media_player") and not self.media_player.is_playing():
+                        self._show_subtitle_drag_layer()
+                    self._timed_layer_preview_signature = None
+                    if hasattr(self, "refresh_timed_layer_preview"):
+                        self.refresh_timed_layer_preview()
+                    self._select_video_layer_for_inspector()
+
+                def _on_overlay_dismissed():
+                    if not self.isVisible() or not is_current_media_request():
+                        return
+                    self.hide_loading_overlay(fade=False)
+                    # Let Qt repaint the editor before revealing MPV's native child window.
+                    QTimer.singleShot(100, _show_loaded_preview)
+
+                QTimer.singleShot(150, _on_overlay_dismissed)
 
             QTimer.singleShot(50, _deferred_load_media)
         except Exception as _load_err:
-            self.hide_loading_overlay(fade=False)
+            if self._project_media_request is media_request:
+                self._project_audio_switching = False
+                self._is_cleaning_or_resetting = False
+                self.hide_loading_overlay(fade=False)
             raise
 
 

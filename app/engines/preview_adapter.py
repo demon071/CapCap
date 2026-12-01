@@ -8,7 +8,7 @@ from preview_processor import (
 
 
 class PreviewAdapter:
-    def mux_audio_for_preview(self, video_path: str, audio_path: str, output_video_path: str, *, target_width=None, target_height=None, output_scale_mode="fit", focus_x=0.5, focus_y=0.5, output_fps=None, video_filter_state=None, video_quality="medium", on_progress=None) -> str:
+    def mux_audio_for_preview(self, video_path: str, audio_path: str, output_video_path: str, *, target_width=None, target_height=None, output_scale_mode="fit", focus_x=0.5, focus_y=0.5, output_fps=None, video_filter_state=None, video_quality="medium", on_progress=None, audio_quality=None) -> str:
         return mux_audio_into_video_for_preview(
             video_path,
             audio_path,
@@ -21,6 +21,7 @@ class PreviewAdapter:
             output_fps=output_fps,
             video_filter_state=video_filter_state,
             video_quality=video_quality,
+            audio_quality=audio_quality,
             on_progress=on_progress,
         )
 
@@ -107,7 +108,6 @@ class PreviewAdapter:
             background_alpha=subtitle_style.get("background_alpha", 0.5),
             bold=subtitle_style.get("bold", False),
             preset_key=subtitle_style.get("preset_key", ""),
-            auto_keyword_highlight=subtitle_style.get("auto_keyword_highlight", False),
             animation_duration=subtitle_style.get("animation_duration", 0.22),
             manual_highlights=subtitle_style.get("manual_highlights", []),
             word_timings=subtitle_style.get("word_timings", []),

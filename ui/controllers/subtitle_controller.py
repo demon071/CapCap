@@ -1,7 +1,7 @@
 import os
 import time
 
-from PySide6.QtCore import Qt, QTimer, QSettings, QEventLoop
+from PySide6.QtCore import Qt, QTimer, QSettings, QEventLoop, Signal
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -22,6 +22,8 @@ from PySide6.QtWidgets import (
 )
 
 from worker_adapters import ContextExtractionWorker, RewriteTranslationWorker, TranscriptionWorker, TranslationWorker
+from services.gui_project_bridge import uses_original_subtitles
+from services.project_service import ProjectService
 from translation import (
     TranslationOrchestrator,
     clean_dialogue_context,
@@ -164,28 +166,19 @@ class TranslationPromptDialog(QDialog):
 
         layout.addWidget(self.preset_combo)
 
-        # Auto-detect dialogue context & pronouns checkbox
-        self.auto_context_cb = QCheckBox(t("Auto-detect dialogue context & pronouns"))
-        saved_auto = self.settings.value("auto_translation_context", os.getenv("CAPCAP_AUTO_TRANSLATION_CONTEXT", "1"))
-        is_checked = str(saved_auto).strip().lower() not in ("0", "false", "no")
-        self.auto_context_cb.setChecked(is_checked)
-        self.auto_context_cb.setToolTip(
-            t("AI analyzes the full script for short videos or the opening lines for long videos to build character, "
-              "role, and two-way address_rules profiles for consistent pronouns.")
-        )
-        layout.addWidget(self.auto_context_cb)
-
-        # Review character profiles & address rules checkbox
-        self.review_context_cb = QCheckBox(t("Review character & pronoun rules before translating"))
-        saved_review = self.settings.value("review_translation_context", os.getenv("CAPCAP_REVIEW_TRANSLATION_CONTEXT", "1"))
-        is_review_checked = str(saved_review).strip().lower() not in ("0", "false", "no")
-        self.review_context_cb.setChecked(is_review_checked and self.auto_context_cb.isChecked())
-        self.review_context_cb.setEnabled(self.auto_context_cb.isChecked())
-        self.review_context_cb.setToolTip(
-            t("Pause after AI analyzes characters and pronouns to let you review and adjust them before translating batches.")
-        )
-        self.auto_context_cb.toggled.connect(self._on_auto_context_toggled)
-        layout.addWidget(self.review_context_cb)
+        state = getattr(self.parent(), "current_project_state", None)
+        root = str(getattr(state, "project_root", "") or "")
+        self.use_context_cb = QCheckBox(t("Use saved characters & context"))
+        self.use_context_cb.setEnabled(bool(ProjectService.load_dialogue_context(root)))
+        self.use_context_cb.setChecked(self.use_context_cb.isEnabled())
+        layout.addWidget(self.use_context_cb)
+        self.character_status = QLabel()
+        self.character_status.setWordWrap(True)
+        layout.addWidget(self.character_status)
+        self.open_characters_btn = QPushButton(t("Review & edit characters"))
+        self.open_characters_btn.clicked.connect(self._open_characters)
+        layout.addWidget(self.open_characters_btn)
+        self._refresh_character_context()
 
         # Prompt editor
         self.prompt_box_label = QLabel(t("System Prompt (Editable):"))
@@ -223,10 +216,24 @@ class TranslationPromptDialog(QDialog):
 
         layout.addLayout(btn_row)
 
-    def _on_auto_context_toggled(self, checked):
-        if not checked:
-            self.review_context_cb.setChecked(False)
-        self.review_context_cb.setEnabled(checked)
+    def _refresh_character_context(self):
+        parent = self.parent()
+        state = getattr(parent, "current_project_state", None)
+        root = str(getattr(state, "project_root", "") or "")
+        available = bool(ProjectService.load_dialogue_context(root))
+        self.use_context_cb.setEnabled(available)
+        if not available:
+            self.use_context_cb.setChecked(False)
+        self.character_status.setText(t("Using saved characters & context") if available else t("No character analysis yet."))
+        controller = getattr(parent, "character_controller", None)
+        if controller is not None and controller.workspace().get("stale"):
+            self.character_status.setText(t("Context & addressing rules need review after speaker changes."))
+
+    def _open_characters(self):
+        controller = getattr(self.parent(), "character_controller", None)
+        if controller is not None:
+            controller.open_editor()
+            self._refresh_character_context()
 
     def _capture_saved_prompt(self):
         text = self.prompt_edit.toPlainText().strip()
@@ -254,10 +261,6 @@ class TranslationPromptDialog(QDialog):
             self.preset_label.setVisible(not is_free_provider)
         if hasattr(self, "preset_combo"):
             self.preset_combo.setVisible(not is_free_provider)
-        if hasattr(self, "auto_context_cb"):
-            self.auto_context_cb.setVisible(not is_free_provider)
-        if hasattr(self, "review_context_cb"):
-            self.review_context_cb.setVisible(not is_free_provider)
         if hasattr(self, "prompt_box_label"):
             self.prompt_box_label.setVisible(not is_free_provider)
         if hasattr(self, "prompt_edit"):
@@ -273,8 +276,6 @@ class TranslationPromptDialog(QDialog):
             self.provider_hint.setText(t("⚠️ Ollama runs directly on your computer hardware (GPU/CPU/RAM). Translation speed depends on your specs; if it exceeds timeout, it will automatically fall back to Google Translate."))
             self.prompt_edit.setEnabled(True)
             self.preset_combo.setEnabled(True)
-            self.auto_context_cb.setEnabled(True)
-            self.review_context_cb.setEnabled(self.auto_context_cb.isChecked())
             self._resize_for_prompt()
         elif provider == "browser_ai":
             plat = os.getenv("CAPCAP_BROWSER_AI_PLATFORM", "gemini").strip().lower()
@@ -284,15 +285,11 @@ class TranslationPromptDialog(QDialog):
             self.provider_hint.setText(t("🌐 Using {platform} via Browser Extension ({mode}). Make sure Chrome/Edge is open with the CapCap Extension enabled.", platform=plat_name, mode=temp_label))
             self.prompt_edit.setEnabled(True)
             self.preset_combo.setEnabled(True)
-            self.auto_context_cb.setEnabled(True)
-            self.review_context_cb.setEnabled(self.auto_context_cb.isChecked())
             self._resize_for_prompt()
         else:
             self.provider_hint.setText("")
             self.prompt_edit.setEnabled(True)
             self.preset_combo.setEnabled(True)
-            self.auto_context_cb.setEnabled(True)
-            self.review_context_cb.setEnabled(self.auto_context_cb.isChecked())
             self._resize_for_prompt()
 
     def _resize_for_prompt(self):
@@ -328,17 +325,7 @@ class TranslationPromptDialog(QDialog):
             self.selected_prompt = current_prompt
             self.is_custom_prompt = True
 
-        auto_val = "1" if self.auto_context_cb.isChecked() else "0"
-        self.settings.setValue("auto_translation_context", auto_val)
-        os.environ["CAPCAP_AUTO_TRANSLATION_CONTEXT"] = auto_val
-
-        review_val = "1" if (self.review_context_cb.isChecked() and self.auto_context_cb.isChecked()) else "0"
-        self.settings.setValue("review_translation_context", review_val)
-        os.environ["CAPCAP_REVIEW_TRANSLATION_CONTEXT"] = review_val
-
-        self.selected_auto_context = bool(self.auto_context_cb.isChecked())
-        self.selected_review_context = bool(self.review_context_cb.isChecked() and self.auto_context_cb.isChecked())
-
+        self.selected_use_context = self.use_context_cb.isChecked()
         if self._persist_preset:
             self.settings.setValue("translation_preset_id", self.selected_preset_id)
             os.environ["CAPCAP_TRANSLATION_PRESET_ID"] = self.selected_preset_id
@@ -347,8 +334,6 @@ class TranslationPromptDialog(QDialog):
         legacy_s = QSettings("CapCap", "CapCap")
         if self._persist_preset:
             legacy_s.setValue("translation_preset_id", self.selected_preset_id)
-        legacy_s.setValue("auto_translation_context", auto_val)
-        legacy_s.setValue("review_translation_context", review_val)
 
         self.accept()
 
@@ -447,6 +432,8 @@ class TranslationPromptDialog(QDialog):
 
 class DialogueContextReviewDialog(QDialog):
     """Modal dialog allowing the user to review, edit, re-analyze, or skip character address rules."""
+
+    context_updated = Signal(str)
 
     def __init__(
         self,
@@ -614,6 +601,7 @@ class DialogueContextReviewDialog(QDialog):
             cleaned = clean_dialogue_context(ctx) if ctx else ""
             self.text_edit.setPlainText(cleaned)
             if cleaned and cleaned.strip():
+                self.context_updated.emit(cleaned)
                 self.status_label.setText(t("✓ Re-analysis complete."))
             else:
                 self.status_label.setText(t("⚠️ AI returned empty character rules."))
@@ -720,6 +708,7 @@ class SubtitleController:
     def __init__(self, gui):
         self.gui = gui
         self._translation_placeholder = ""
+        self._translation_on_success = None
 
     def _show_translation_progress(self, *, is_retranslation: bool, provider_name: str = ""):
         from widgets.translation_progress_dialog import TranslationProgressDialog
@@ -731,6 +720,7 @@ class SubtitleController:
         dialog.show()
 
     def _on_translation_canceled(self):
+        self._translation_on_success = None
         worker = getattr(self.gui, "translation_thread", None)
         if worker is not None:
             worker.cancel()
@@ -938,7 +928,9 @@ class SubtitleController:
             self.gui.log("[OCR Region] Hidden after OCR transcription completed.")
         self.gui._pipeline_advance("transcription")
 
-    def run_translation(self, show_prompt_dialog: bool = True):
+    def run_translation(self, show_prompt_dialog: bool = True, *, on_success=None, selected_indexes=None):
+        if getattr(getattr(self.gui, "character_controller", None), "busy", False) is True:
+            return
         secondary = getattr(self.gui, "subtitle_presentation_controller", None)
         if secondary is not None and getattr(secondary, "busy", False) is True:
             self.gui.log("[Translation] Secondary subtitles are still being created.")
@@ -957,8 +949,9 @@ class SubtitleController:
         if state and translation_signature:
             cached_signature = str(state.settings.get("translation_signature", "") or "").strip()
             cached_translation_path = str(state.artifacts.get("translation_final", "") or "").strip()
-            if cached_signature == translation_signature and cached_translation_path and os.path.exists(cached_translation_path):
-                if not (self.gui.current_translated_segments or self.gui.translated_text.toPlainText().strip()):
+            if selected_indexes is None and cached_signature == translation_signature and cached_translation_path and os.path.exists(cached_translation_path):
+                using_original = uses_original_subtitles(state)
+                if not using_original and not (self.gui.current_translated_segments or self.gui.translated_text.toPlainText().strip()):
                     self.gui.load_project_context(state)
                 self.gui.progress_bar.setValue(100)
                 self.gui.refresh_ui_state()
@@ -982,7 +975,17 @@ class SubtitleController:
                         self.gui.project_service.save_project(state)
                     self.gui.log("[Translation] Re-translate confirmed by user; bypassing cache.")
                 else:
+                    if using_original:
+                        if msg_box.clickedButton() != btn_reuse:
+                            return
+                        state.set_setting("use_original_subtitles", False)
+                        state.set_step_status("translate_raw", "done")
+                        self.gui.project_service.save_project(state)
+                        self.gui.load_project_context(state)
+                        self.gui.refresh_ui_state()
                     self.gui.log("[Translation] Reused existing translation result.")
+                    if on_success and msg_box.clickedButton() == btn_reuse:
+                        on_success()
                     return
 
         src_lang = self.gui.get_source_language_code()
@@ -991,8 +994,7 @@ class SubtitleController:
         chosen_provider = ""
         chosen_batch_size = None
         chosen_prompt = ""
-        chosen_auto_context = True
-        chosen_review_context = False
+        chosen_use_context = True
 
         if show_prompt_dialog:
             try:
@@ -1004,18 +1006,13 @@ class SubtitleController:
                 chosen_provider = dialog.selected_provider
                 chosen_batch_size = getattr(dialog, "selected_batch_size", None)
                 chosen_prompt = dialog.selected_prompt
-                chosen_auto_context = getattr(dialog, "selected_auto_context", True)
-                chosen_review_context = getattr(dialog, "selected_review_context", False)
+                chosen_use_context = dialog.selected_use_context
             except Exception as exc:
                 self.gui.log(f"[Translation] Warning: Could not open translation settings dialog ({exc}). Using defaults.")
                 import traceback
                 traceback.print_exc()
         else:
             settings = getattr(self.gui, "settings", None) or QSettings("CapCap", "CapCap")
-            saved_auto = settings.value("auto_translation_context", os.getenv("CAPCAP_AUTO_TRANSLATION_CONTEXT", "1"))
-            chosen_auto_context = str(saved_auto).strip().lower() not in ("0", "false", "no")
-            saved_review = settings.value("review_translation_context", os.getenv("CAPCAP_REVIEW_TRANSLATION_CONTEXT", "1"))
-            chosen_review_context = chosen_auto_context and (str(saved_review).strip().lower() not in ("0", "false", "no"))
             chosen_provider = (
                 os.getenv("OPENAI_PROVIDER")
                 or os.getenv("AI_POLISHER_PROVIDER")
@@ -1023,9 +1020,6 @@ class SubtitleController:
             )
 
         self.gui._last_translation_provider = chosen_provider
-        if chosen_provider == "google":
-            chosen_auto_context = False
-            chosen_review_context = False
 
         chosen_preset_id = os.getenv("CAPCAP_TRANSLATION_PRESET_ID") or "general_default"
         has_diarization = False
@@ -1051,17 +1045,22 @@ class SubtitleController:
                 has_diarization = True
                 speaker_count = len(speakers)
 
-        confirmed_context = ""
-        if chosen_provider != "google" and chosen_auto_context and chosen_review_context and source_segments:
-            confirmed_context = self._extract_and_review_context(
-                source_segments=source_segments,
-                src_lang=src_lang,
-                target_lang=target_lang,
-                provider=chosen_provider,
-            )
-            if confirmed_context is None:
-                # User canceled during context extraction or review
+        confirmed_context = "__SKIP__"
+        if chosen_use_context:
+            confirmed_context = ProjectService.load_dialogue_context(getattr(state, "project_root", "")) or "__SKIP__"
+        else:
+            source_segments = [dict(cue, metadata=dict(cue.get("metadata", {}))) for cue in source_segments or []]
+            for cue in source_segments:
+                cue.pop("speaker", None)
+                cue["metadata"].pop("speaker", None)
+
+        subset = None
+        if selected_indexes is not None:
+            subset = sorted(set(selected_indexes))
+            if not subset or len(self.gui.current_translated_segments or []) != len(source_segments):
+                QMessageBox.warning(self.gui, t("Translate again"), t("Translate all subtitles before translating a selection."))
                 return
+            source_segments = [source_segments[i] for i in subset]
 
         diarize_label = f"ON ({speaker_count} speakers)" if has_diarization else "OFF"
         prompt_label = f"'{chosen_preset_id}' (Customized)" if chosen_prompt else f"'{chosen_preset_id}'"
@@ -1095,12 +1094,43 @@ class SubtitleController:
             segments=source_segments,
             context_guidance=confirmed_context,
             parent=self.gui,
+            project_root=getattr(state, "project_root", ""),
         )
-        self.gui.translation_thread.finished.connect(self.gui.on_translation_finished)
+        if subset is None:
+            self.gui.translation_thread.finished.connect(self.gui.on_translation_finished)
+        else:
+            self.gui.translation_thread.finished.connect(
+                lambda text, error, notice: self._selected_translation_finished(subset, text, error, notice)
+            )
         self.gui.translation_thread.progress.connect(self.on_translation_progress)
-        self.gui.translation_thread.batch_ready.connect(self.on_translation_batch_ready)
+        if subset is None:
+            self.gui.translation_thread.batch_ready.connect(self.on_translation_batch_ready)
         self.gui.translation_thread.status_changed.connect(self.on_translation_status_changed)
+        self.gui.translation_thread.dialogue_context_saved.connect(self.gui.refresh_saved_dialogue_context_button)
+        self._translation_on_success = on_success
         self.gui.translation_thread.start()
+
+    def _selected_translation_finished(self, indexes, srt, error, notice):
+        if not error and srt:
+            from translation.srt_utils import parse_srt
+            rows = parse_srt(srt)
+            if len(rows) != len(indexes):
+                error = "Translation returned a different number of selected cues."
+            else:
+                merged = [dict(cue) for cue in self.gui.current_translated_segments]
+                for index, row in zip(indexes, rows):
+                    merged[index]["text"] = row["text"]
+                srt = self.gui.format_to_srt(merged)
+        state = self.gui.current_project_state
+        previous_pending = set(state.settings.get("character_translation_dirty_cues", [])) if state else set()
+        self.gui.on_translation_finished(srt, error, notice)
+        state = self.gui.current_project_state
+        if not error and state is not None:
+            pending = previous_pending - set(indexes)
+            state.set_setting("character_translation_dirty_cues", sorted(pending))
+            if pending:
+                state.set_setting("translation_signature", "")
+            self.gui.project_service.save_project(state)
 
     def _extract_and_review_context(
         self,
@@ -1117,6 +1147,13 @@ class SubtitleController:
         """
         if not source_segments:
             return ""
+
+        state = getattr(self.gui, "current_project_state", None)
+        project_root = getattr(state, "project_root", "")
+
+        def save_context(context: str):
+            if ProjectService.save_dialogue_context(project_root, context):
+                self.gui.refresh_saved_dialogue_context_button()
 
         progress = QProgressDialog(
             t("Analyzing dialogue & establishing pronoun rules..."),
@@ -1147,6 +1184,7 @@ class SubtitleController:
         def on_ready(ctx: str):
             extracted["text"] = ctx
             extracted["done"] = True
+            save_context(clean_dialogue_context(ctx))
             try:
                 progress.canceled.disconnect(on_canceled)
             except Exception:
@@ -1197,6 +1235,7 @@ class SubtitleController:
             provider=provider,
             error_hint=extracted.get("error", ""),
         )
+        review_dialog.context_updated.connect(save_context)
         if review_dialog.exec() != QDialog.Accepted:
             self.gui.log("[Translation] Translation canceled during pronoun rules review.")
             return None
@@ -1206,8 +1245,32 @@ class SubtitleController:
             return "__SKIP__"
 
         result = review_dialog.result_context or ""
+        save_context(result)
         self.gui.log(f"[Translation] Confirmed pronoun rules ({len(result.splitlines())} lines).")
         return result
+
+    def show_saved_dialogue_context(self):
+        state = getattr(self.gui, "current_project_state", None)
+        text = ProjectService.load_dialogue_context(getattr(state, "project_root", ""))
+        if not text:
+            QMessageBox.information(
+                self.gui, t("Dialogue context & addressing rules"), t("No saved dialogue context for this project.")
+            )
+            return
+
+        dialog = QDialog(self.gui)
+        dialog.setWindowTitle(t("Dialogue context & addressing rules"))
+        dialog.resize(700, 520)
+        layout = QVBoxLayout(dialog)
+        context = QPlainTextEdit(dialog)
+        context.setReadOnly(True)
+        context.setPlainText(text)
+        layout.addWidget(context)
+        close = QPushButton(t("Close"), dialog)
+        close.clicked.connect(dialog.accept)
+        layout.addWidget(close, alignment=Qt.AlignRight)
+        dialog.exec()
+        dialog.deleteLater()
 
     def on_translation_status_changed(self, provider: str, message: str = ""):
         dialog = getattr(self.gui, "_translation_progress_dialog", None)
@@ -1234,6 +1297,8 @@ class SubtitleController:
                 print(f"[Translation] Error applying partial batch: {e}")
 
     def on_translation_finished(self, translated_srt, error, fallback_notice=""):
+        on_success = self._translation_on_success
+        self._translation_on_success = None
         self._close_translation_progress()
         self.gui.translate_btn.setEnabled(True)
         worker = getattr(self.gui, "translation_thread", None)
@@ -1279,6 +1344,7 @@ class SubtitleController:
 
         state = getattr(self.gui, "current_project_state", None)
         if state is not None:
+            state.set_setting("character_translation_dirty_cues", [])
             state.set_setting("translation_fallback_notice", fallback_notice.removeprefix("BING_FALLBACK\n"))
         self.gui.apply_edited_translation(show_message=False, force_apply=True, provider=actual_provider)
 
@@ -1314,7 +1380,10 @@ class SubtitleController:
             self.gui.log(f"[Translation] {fallback_notice}")
 
         self.gui.refresh_ui_state()
-        self.gui._pipeline_advance("translation")
+        if on_success and self.gui.current_translated_segments:
+            on_success()
+        else:
+            self.gui._pipeline_advance("translation")
 
     def _collapse_translated_segments_for_rewrite(self, source_segments, translated_segments):
         source_segments = list(source_segments or [])
@@ -1526,7 +1595,6 @@ class SubtitleController:
         self.gui._sync_hidden_translated_text_from_segments()
         self.gui.apply_segments_to_timeline()
         self.gui.persist_current_timeline_project_data()
-        self.gui.refresh_auto_keyword_highlights(force=True)
         self.gui.schedule_live_subtitle_preview_refresh()
         self.gui.schedule_auto_frame_preview()
         self.gui.update_project_step("refine_translation", "done")
@@ -1582,7 +1650,6 @@ class SubtitleController:
             self.gui.current_translated_segment_models = self.gui._dict_segments_to_models(applied_segments, translated=True)
             normalized_srt = self.gui.format_to_srt(self.gui.current_translated_segments)
 
-        self.gui.refresh_auto_keyword_highlights(force=True)
         self.gui.translated_text.setText(normalized_srt)
         self.gui.apply_segments_to_timeline()
 

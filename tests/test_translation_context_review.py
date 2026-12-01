@@ -1,6 +1,7 @@
 import os
 import sys
 import unittest
+from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, patch
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -25,6 +26,7 @@ from ui.controllers.subtitle_controller import (
     TranslationPromptDialog,
 )
 from app.translation.orchestrator import TranslationOrchestrator
+from services.project_service import ProjectService
 
 
 class TestTranslationPromptDialogContextOption(unittest.TestCase):
@@ -56,57 +58,28 @@ class TestTranslationPromptDialogContextOption(unittest.TestCase):
         else:
             os.environ.pop("OPENAI_PROVIDER", None)
 
-    def test_review_checkbox_toggles_with_auto_context(self):
-        parent = None
-        dialog = TranslationPromptDialog(parent, src_lang="zh", target_lang="vi")
-
-        # By default auto context is True, review context is enabled
-        self.assertTrue(dialog.auto_context_cb.isEnabled())
-        self.assertTrue(dialog.review_context_cb.isEnabled())
-        self.assertTrue(dialog.review_context_cb.isChecked())
-
-        # Unchecking auto context must disable review context
-        dialog.auto_context_cb.setChecked(False)
-        self.assertFalse(dialog.review_context_cb.isEnabled())
-        self.assertFalse(dialog.review_context_cb.isChecked())
-
-        # Checking auto context re-enables review context
-        dialog.auto_context_cb.setChecked(True)
-        self.assertTrue(dialog.review_context_cb.isEnabled())
-        self.assertFalse(dialog.review_context_cb.isChecked())
-        dialog.review_context_cb.setChecked(True)
-        self.assertTrue(dialog.review_context_cb.isChecked())
-
-    def test_saved_review_is_unchecked_when_auto_context_is_off(self):
-        settings = QSettings("CapCap", "VideoTranslatorGUI")
-        original = settings.value("auto_translation_context", "1")
-        try:
-            settings.setValue("auto_translation_context", "0")
-            settings.setValue("review_translation_context", "1")
-            dialog = TranslationPromptDialog(None, src_lang="zh", target_lang="vi")
-            self.assertFalse(dialog.auto_context_cb.isChecked())
-            self.assertFalse(dialog.review_context_cb.isChecked())
-            self.assertFalse(dialog.review_context_cb.isEnabled())
-        finally:
-            settings.setValue("auto_translation_context", original)
-
-    def test_save_prompts_stores_review_context_setting(self):
+    def test_empty_project_disables_saved_context(self):
         dialog = TranslationPromptDialog(None, src_lang="zh", target_lang="vi")
-        dialog.auto_context_cb.setChecked(True)
-        dialog.review_context_cb.setChecked(True)
-        dialog._on_translate()
+        self.assertFalse(dialog.use_context_cb.isEnabled())
+        self.assertFalse(dialog.use_context_cb.isChecked())
+        dialog.deleteLater()
 
-        self.assertTrue(dialog.selected_auto_context)
-        self.assertTrue(dialog.selected_review_context)
-        self.assertEqual(dialog.settings.value("review_translation_context"), "1")
+    def test_saved_context_checkbox_defaults_on(self):
+        from types import SimpleNamespace
+        from PySide6.QtWidgets import QWidget
+        with TemporaryDirectory() as root:
+            ProjectService.save_dialogue_context(root, "A calls B em")
+            parent = QWidget()
+            parent.current_project_state = SimpleNamespace(project_root=root)
+            dialog = TranslationPromptDialog(parent, src_lang="zh", target_lang="vi")
+            self.assertTrue(dialog.use_context_cb.isEnabled())
+            self.assertTrue(dialog.use_context_cb.isChecked())
+            dialog.use_context_cb.setChecked(False)
+            dialog._on_translate()
+            self.assertFalse(dialog.selected_use_context)
+            dialog.deleteLater()
+            parent.deleteLater()
 
-        # When auto context is unchecked, review context is forced to False
-        dialog.auto_context_cb.setChecked(False)
-        dialog.review_context_cb.setChecked(True)
-        dialog._on_translate()
-        self.assertFalse(dialog.selected_auto_context)
-        self.assertFalse(dialog.selected_review_context)
-        self.assertEqual(dialog.settings.value("review_translation_context"), "0")
 
 
 class TestDialogueContextReviewDialog(unittest.TestCase):
@@ -163,6 +136,32 @@ class TestDialogueContextReviewDialog(unittest.TestCase):
 
 
 class TestOrchestratorContextGuidanceHandling(unittest.TestCase):
+    def test_automatic_context_is_available_before_translate_batches(self):
+        orch = TranslationOrchestrator()
+        polisher = MagicMock()
+        polisher.is_configured.return_value = True
+        context = "A calls B em."
+        callback = MagicMock()
+
+        def polish(*args, **kwargs):
+            callback.assert_called_once_with(context)
+            return ["Xin chào"], [], "test_model"
+
+        polisher.polish_batch.side_effect = polish
+
+        with patch.dict(os.environ, {"CAPCAP_AUTO_TRANSLATION_CONTEXT": "1"}), \
+             patch.object(orch, "_resolve_ai_provider", return_value=("google_ai_studio", polisher)), \
+             patch("app.translation.orchestrator.learn_dialogue_context", return_value=context):
+            result = orch.translate_segments(
+                segments=[{"start": 0.0, "end": 1.0, "text": "你好"}],
+                src_lang="zh",
+                target_lang="vi",
+                dialogue_context_callback=callback,
+            )
+
+        self.assertTrue(result.success)
+        callback.assert_called_once_with(context)
+
     def test_skip_sentinel_bypasses_learning(self):
         orch = TranslationOrchestrator()
         # Mock _resolve_ai_provider
@@ -201,22 +200,74 @@ class TestSubtitleControllerIntegration(unittest.TestCase):
         self.controller = SubtitleController(self.gui)
         self.controller._show_translation_progress = MagicMock()
 
+    @patch("ui.controllers.subtitle_controller.DialogueContextReviewDialog")
+    @patch("ui.controllers.subtitle_controller.QProgressDialog")
+    @patch("ui.controllers.subtitle_controller.ContextExtractionWorker")
+    def test_closing_review_keeps_result_for_the_project(self, worker_class, _progress_class, review_class):
+        worker = worker_class.return_value
+        context = "Nhân vật A gọi B là em."
+        worker.start.side_effect = lambda: worker.context_ready.connect.call_args.args[0](context)
+        review_class.return_value.exec.return_value = QDialog.Rejected
+
+        with TemporaryDirectory() as project_root, TemporaryDirectory() as another_project:
+            self.gui.current_project_state.project_root = project_root
+            result = self.controller._extract_and_review_context(self.gui.current_segments, "zh", "vi", "chatgpt")
+            self.assertIsNone(result)
+            self.assertEqual(ProjectService.load_dialogue_context(project_root), context)
+            self.assertEqual(ProjectService.load_dialogue_context(another_project), "")
+
+    def test_saved_context_view_reopens_without_requesting_ai(self):
+        from pathlib import Path
+        from types import SimpleNamespace
+        from PySide6.QtWidgets import QWidget, QPlainTextEdit
+        from ui.main_window import VideoTranslatorGUI
+
+        parent = QWidget()
+        controller = SubtitleController(parent)
+        context = "Bối cảnh học đường. A gọi B là em."
+        with TemporaryDirectory() as project_root, TemporaryDirectory() as other_project:
+            self.assertTrue(ProjectService.save_dialogue_context(project_root, context))
+            gui = SimpleNamespace(current_project_state=SimpleNamespace(project_root=project_root))
+            from PySide6.QtWidgets import QPushButton
+            gui.view_dialogue_context_btn = QPushButton()
+            VideoTranslatorGUI.refresh_saved_dialogue_context_button(gui)
+            self.assertFalse(gui.view_dialogue_context_btn.isHidden())
+            parent.current_project_state = gui.current_project_state
+
+            def close_view(dialog):
+                editor = dialog.findChild(QPlainTextEdit)
+                self.assertEqual(editor.toPlainText(), context)
+                self.assertTrue(editor.isReadOnly())
+                return QDialog.Accepted
+
+            with patch.object(QDialog, "exec", new=close_view), \
+                 patch("ui.controllers.subtitle_controller.ContextExtractionWorker") as worker:
+                controller.show_saved_dialogue_context()
+                worker.assert_not_called()
+
+            gui.current_project_state = SimpleNamespace(project_root=other_project)
+            VideoTranslatorGUI.refresh_saved_dialogue_context_button(gui)
+            self.assertTrue(gui.view_dialogue_context_btn.isHidden())
+            self.assertTrue(Path(ProjectService.dialogue_context_path(project_root)).is_file())
+            gui.view_dialogue_context_btn.deleteLater()
+        parent.deleteLater()
+
     @patch("ui.controllers.subtitle_controller.TranslationPromptDialog")
     @patch("ui.controllers.subtitle_controller.TranslationWorker")
-    def test_run_translation_calls_review_when_enabled(self, mock_worker_cls, mock_dialog_cls):
+    def test_run_translation_uses_saved_guidance_when_enabled(self, mock_worker_cls, mock_dialog_cls):
         mock_dialog = MagicMock()
         mock_dialog.exec.return_value = QDialog.Accepted
         mock_dialog.selected_provider = "google_ai_studio"
         mock_dialog.selected_batch_size = 50
         mock_dialog.selected_prompt = "custom prompt"
-        mock_dialog.selected_auto_context = True
+        mock_dialog.selected_use_context = True
         mock_dialog.selected_review_context = True
         mock_dialog_cls.return_value = mock_dialog
 
         mock_worker_instance = MagicMock()
         mock_worker_cls.return_value = mock_worker_instance
 
-        with patch.object(self.controller, "_extract_and_review_context", return_value="A calls B anh") as mock_review:
+        with patch("ui.controllers.subtitle_controller.ProjectService.load_dialogue_context", return_value="A calls B anh") as mock_review:
             self.controller.run_translation(show_prompt_dialog=True)
 
             mock_review.assert_called_once()
@@ -226,13 +277,13 @@ class TestSubtitleControllerIntegration(unittest.TestCase):
 
     @patch("ui.controllers.subtitle_controller.TranslationPromptDialog")
     @patch("ui.controllers.subtitle_controller.TranslationWorker")
-    def test_run_translation_bypasses_review_when_auto_context_disabled(self, mock_worker_cls, mock_dialog_cls):
+    def test_run_translation_skips_saved_guidance_when_disabled(self, mock_worker_cls, mock_dialog_cls):
         mock_dialog = MagicMock()
         mock_dialog.exec.return_value = QDialog.Accepted
         mock_dialog.selected_provider = "google_ai_studio"
         mock_dialog.selected_batch_size = 50
         mock_dialog.selected_prompt = ""
-        mock_dialog.selected_auto_context = False
+        mock_dialog.selected_use_context = False
         mock_dialog.selected_review_context = False
         mock_dialog_cls.return_value = mock_dialog
 
@@ -245,17 +296,18 @@ class TestSubtitleControllerIntegration(unittest.TestCase):
             mock_review.assert_not_called()
             mock_worker_cls.assert_called_once()
             _, kwargs = mock_worker_cls.call_args
-            self.assertEqual(kwargs.get("context_guidance"), "")
+            self.assertEqual(kwargs.get("context_guidance"), "__SKIP__")
 
     @patch("ui.controllers.subtitle_controller.TranslationPromptDialog")
     @patch("ui.controllers.subtitle_controller.TranslationWorker")
     def test_run_translation_bypasses_review_when_provider_is_google(self, mock_worker_cls, mock_dialog_cls):
         mock_dialog = MagicMock()
         mock_dialog.exec.return_value = QDialog.Accepted
+        mock_dialog.selected_use_context = False
         mock_dialog.selected_provider = "google"
         mock_dialog.selected_batch_size = 50
         mock_dialog.selected_prompt = ""
-        mock_dialog.selected_auto_context = True
+        mock_dialog.selected_use_context = True
         mock_dialog.selected_review_context = True
         mock_dialog_cls.return_value = mock_dialog
 
@@ -268,25 +320,14 @@ class TestSubtitleControllerIntegration(unittest.TestCase):
             mock_review.assert_not_called()
             mock_worker_cls.assert_called_once()
             _, kwargs = mock_worker_cls.call_args
-            self.assertEqual(kwargs.get("context_guidance"), "")
+            self.assertEqual(kwargs.get("context_guidance"), "__SKIP__")
 
     @patch("ui.controllers.subtitle_controller.TranslationPromptDialog")
     @patch("ui.controllers.subtitle_controller.TranslationWorker")
-    def test_run_translation_aborts_when_user_cancels_review(self, mock_worker_cls, mock_dialog_cls):
-        mock_dialog = MagicMock()
-        mock_dialog.exec.return_value = QDialog.Accepted
-        mock_dialog.selected_provider = "google_ai_studio"
-        mock_dialog.selected_batch_size = 50
-        mock_dialog.selected_prompt = ""
-        mock_dialog.selected_auto_context = True
-        mock_dialog.selected_review_context = True
-        mock_dialog_cls.return_value = mock_dialog
-
-        with patch.object(self.controller, "_extract_and_review_context", return_value=None) as mock_review:
-            self.controller.run_translation(show_prompt_dialog=True)
-
-            mock_review.assert_called_once()
-            mock_worker_cls.assert_not_called()
+    def test_run_translation_aborts_when_settings_are_closed(self, mock_worker_cls, mock_dialog_cls):
+        mock_dialog_cls.return_value.exec.return_value = QDialog.Rejected
+        self.controller.run_translation(show_prompt_dialog=True)
+        mock_worker_cls.assert_not_called()
 
     def test_on_translation_status_changed_updates_dialog(self):
         mock_dialog = MagicMock()

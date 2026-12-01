@@ -32,6 +32,7 @@ class WorkflowRuntime:
         transcription_engine: str = "whisper",
         speaker_diarization: bool = False,
         speaker_diarization_num_speakers: int = -1,
+        analyze_dialogue_context: bool | None = None,
         skip_translation: bool = False,
         prefetch_voice_name: str = "",
         prefetch_voice_speed: float = 1.0,
@@ -54,6 +55,7 @@ class WorkflowRuntime:
             transcription_engine=transcription_engine,
             speaker_diarization=speaker_diarization,
             speaker_diarization_num_speakers=speaker_diarization_num_speakers,
+            analyze_dialogue_context=analyze_dialogue_context,
             skip_translation=skip_translation,
             prefetch_voice_name=prefetch_voice_name,
             prefetch_voice_speed=prefetch_voice_speed,
@@ -151,6 +153,7 @@ class WorkflowRuntime:
         project_temp_dir: str = "",
         on_progress: callable = None,
         video_quality: str = "medium",
+        audio_quality=None,
     ) -> str:
         return self.export_workflow.run(
             video_path=video_path,
@@ -172,6 +175,7 @@ class WorkflowRuntime:
             project_temp_dir=project_temp_dir,
             on_progress=on_progress,
             video_quality=video_quality,
+            audio_quality=audio_quality,
         )
 
     def project_state_path(self, state) -> str:

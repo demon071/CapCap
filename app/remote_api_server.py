@@ -295,6 +295,7 @@ class CapCapRemoteHandler(BaseHTTPRequestHandler):
         _reload_env()
         segments = list(payload.get("segments") or [])
         status_updates = []
+        dialogue_context = []
         from contextlib import nullcontext
         from translation.prompt_context import translation_prompt_scope
         scope = translation_prompt_scope(payload["translation_preset_id"]) if payload.get("translation_preset_id") else nullcontext()
@@ -307,9 +308,13 @@ class CapCapRemoteHandler(BaseHTTPRequestHandler):
                 optimize_subtitles=False,
                 style_instruction=str(payload.get("style_instruction", "") or ""),
                 status_callback=lambda provider, message: status_updates.append((provider, message)),
-                **{key: payload[key] for key in ("custom_system_prompt", "override_provider", "polish_batch_size", "context_guidance") if payload.get(key) is not None},
+                dialogue_context_callback=dialogue_context.append if payload.get("include_dialogue_context") is True else None,
+                **{key: payload[key] for key in ("custom_system_prompt", "override_provider", "polish_batch_size", "context_guidance", "use_speaker_tags", "project_root") if payload.get(key) is not None},
             )
-        return {"ok": True, "segments": list(result or []), "translation_status": status_updates}
+        response = {"ok": True, "segments": list(result or []), "translation_status": status_updates}
+        if dialogue_context:
+            response["dialogue_context"] = dialogue_context[-1]
+        return response
 
     def _handle_translate_srt(self, payload: dict) -> dict:
         _reload_env()
@@ -423,6 +428,7 @@ class CapCapRemoteHandler(BaseHTTPRequestHandler):
                 whisper_model_name=str(payload.get("whisper_model_name", "base") or "base"),
                 transcription_engine=str(payload.get("transcription_engine", "whisper") or "whisper"),
                 speaker_diarization=bool(payload.get("speaker_diarization", False)),
+                analyze_dialogue_context=payload.get("analyze_dialogue_context"),
                 speaker_diarization_num_speakers=int(payload.get("speaker_diarization_num_speakers", -1) or -1),
                 skip_translation=bool(payload.get("skip_translation", False)),
                 force_transcription=bool(payload.get("force_transcription", False)),
@@ -503,6 +509,7 @@ class CapCapRemoteHandler(BaseHTTPRequestHandler):
             output_fill_focus_y=float(payload.get("output_fill_focus_y", 0.5) or 0.5),
             video_filter_state=dict(payload.get("video_filter_state") or {}),
             original_audio_gain_db=float(payload.get("original_audio_gain_db", 0.0) or 0.0),
+            audio_quality=payload.get("audio_quality"),
             project_state_path=str(payload.get("project_state_path", "") or ""),
             project_temp_dir=str(payload.get("project_temp_dir", "") or ""),
         )

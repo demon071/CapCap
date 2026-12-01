@@ -147,7 +147,11 @@ class OmniVoiceTests(unittest.TestCase):
                 return response
             runtime.http.post.side_effect = post
             def convert(args, **kwargs):
-                write_wav(args[-1], rate=int(args[args.index("-ar")+1]))
+                with wave.open(args[args.index("-i") + 1]) as source:
+                    rate = source.getframerate()
+                if "-ar" in args:
+                    rate = int(args[args.index("-ar") + 1])
+                write_wav(args[-1], rate=rate)
             with patch.object(runtime,"_ensure_server"), patch.object(omni,"list_voices",return_value=[voice]), patch.object(omni.subprocess,"run",side_effect=convert):
                 runtime.synthesize(text="Bonjour",wav_path=Path(folder)/"output.wav",voice=voice["id"],language="fr")
             self.assertEqual(original.read_bytes(),original_bytes)
@@ -308,7 +312,8 @@ class OmniVoiceTests(unittest.TestCase):
             voice = dict(id="omnivoice:sample", ref_audio="reference.wav", ref_text="Hello")
             def convert(args, **_):
                 self.assertEqual(target.read_bytes(), b"old")
-                return write_wav(args[-1])
+                self.assertNotIn("-ar", args)
+                return write_wav(args[-1], rate=24000)
             with patch.object(runtime, "_ensure_server"), patch.object(omni, "list_voices", return_value=[voice]), patch.object(omni.subprocess, "run", side_effect=convert):
                 runtime.synthesize(text="Bonjour", wav_path=target, voice=voice["id"], language="fr")
             payload = runtime.http.post.call_args.kwargs["json"]
@@ -317,7 +322,7 @@ class OmniVoiceTests(unittest.TestCase):
             self.assertEqual(payload["options"]["language"], "fr")
             self.assertEqual(payload["options"]["num_inference_steps"], 32)
             with wave.open(str(target)) as audio:
-                self.assertEqual((audio.getframerate(), audio.getnchannels()), (16000, 1))
+                self.assertEqual((audio.getframerate(), audio.getnchannels()), (24000, 1))
 
     def test_timeout_stops_owned_server_and_preserves_previous_output(self):
         import requests
@@ -374,6 +379,8 @@ class OmniVoiceTests(unittest.TestCase):
             target = Path(folder)/"bin/audio_cpp/cpu"
             target.mkdir(parents=True)
             (target/"old.txt").write_text("old")
+            (target/"audiocpp_server.exe").write_bytes(b"MZold")
+            self.assertFalse(service.is_resource_installed(resources.CPU_ID))
             def archive(url, destination, *args):
                 with zipfile.ZipFile(destination, "w") as package:
                     package.writestr("audiocpp_server.exe", b"MZtest")
@@ -383,6 +390,12 @@ class OmniVoiceTests(unittest.TestCase):
             self.assertTrue(service.is_resource_installed(resources.CPU_ID))
             self.assertTrue((target/"runtime.dll").exists())
             self.assertFalse((target/"old.txt").exists())
+            import json
+            receipt = json.loads((target/"capcap-runtime.json").read_text(encoding='utf-8'))
+            self.assertEqual(receipt['version'], 'v0.9.6')
+            receipt['version'] = 'v0.9.3'
+            (target/'capcap-runtime.json').write_text(json.dumps(receipt), encoding='utf-8')
+            self.assertFalse(service.is_resource_installed(resources.CPU_ID))
 
     def test_resource_model_invalid_download_preserves_installed(self):
         with tempfile.TemporaryDirectory() as folder:

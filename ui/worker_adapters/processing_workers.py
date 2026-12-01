@@ -149,7 +149,9 @@ class TranscriptionWorker(QThread):
                     on_progress=_on_progress,
                     asr_options=asr_options,
                 )
-            self.finished.emit(segments if segments else [], "")
+            from services.speech_timing import SpeechTiming
+
+            self.finished.emit(SpeechTiming(self.audio_path).align(segments), "")
         except Exception as exc:
             details = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)).strip()
             print(f"Transcription Thread Error:\n{details}")
@@ -211,9 +213,6 @@ class AlternateRangeTranscriptionWorker(QThread):
                 from runtime_paths import models_path
                 sensevoice_model_dir = models_path("sensevoice")
                 segments = engine.transcribe_audio_sensevoice(temp_audio, sensevoice_model_dir, language=self.language)
-                for segment in segments or []:
-                    segment["start"] = float(segment.get("start", 0.0)) + self.start_time
-                    segment["end"] = float(segment.get("end", 0.0)) + self.start_time
             elif self.engine_name == "capcut":
                 import tempfile
                 temp_audio = os.path.join(tempfile.gettempdir(), f"capcap_range_{int(self.start_time * 1000)}_{int(self.end_time * 1000)}.wav")
@@ -224,12 +223,6 @@ class AlternateRangeTranscriptionWorker(QThread):
                     "-vn", "-ac", "1", "-ar", "16000", temp_audio,
                 ], check=True, **subprocess_hidden_kwargs())
                 segments = engine.transcribe_audio_capcut(temp_audio, language=self.language)
-                for segment in segments or []:
-                    segment["start"] = float(segment.get("start", 0.0)) + self.start_time
-                    segment["end"] = float(segment.get("end", 0.0)) + self.start_time
-                    for word in segment.get("words", []) or []:
-                        word["start"] = float(word.get("start", 0.0)) + self.start_time
-                        word["end"] = float(word.get("end", 0.0)) + self.start_time
             else:
                 try:
                     from asr_options import normalize_asr_options
@@ -250,9 +243,14 @@ class AlternateRangeTranscriptionWorker(QThread):
                     language=self.language,
                     asr_options=asr_options,
                 )
-                for segment in segments or []:
-                    segment["start"] = float(segment.get("start", 0.0)) + self.start_time
-                    segment["end"] = float(segment.get("end", 0.0)) + self.start_time
+            if temp_audio:
+                from services.speech_timing import SpeechTiming
+
+                segments = SpeechTiming(temp_audio).align(segments)
+                for segment in segments:
+                    for item in (segment, *(segment.get("words") or [])):
+                        item["start"] = float(item.get("start", 0.0)) + self.start_time
+                        item["end"] = float(item.get("end", 0.0)) + self.start_time
             self.completed.emit(list(segments or []), "")
         except Exception as exc:
             self.completed.emit([], str(exc))
@@ -267,6 +265,7 @@ class TranslationWorker(QThread):
     batch_ready = Signal(int, list)
     progress = Signal(int, int)
     status_changed = Signal(str, str)
+    dialogue_context_saved = Signal()
 
     def __init__(
         self,
@@ -281,6 +280,8 @@ class TranslationWorker(QThread):
         segments=None,
         context_guidance: str = "",
         parent=None,
+        *,
+        project_root: str = "",
     ):
         super().__init__(parent)
         self.srt_text = srt_text
@@ -293,6 +294,7 @@ class TranslationWorker(QThread):
         self.custom_prompt = str(custom_prompt or "").strip()
         self.segments = segments
         self.context_guidance = str(context_guidance or "").strip()
+        self.project_root = project_root
         self._is_canceled = False
 
     def cancel(self):
@@ -319,6 +321,15 @@ class TranslationWorker(QThread):
                     translate_kwargs["custom_system_prompt"] = self.custom_prompt
                 if self.context_guidance:
                     translate_kwargs["context_guidance"] = self.context_guidance
+                if self.project_root:
+                    from services.project_service import ProjectService
+
+                    def save_context(context):
+                        if ProjectService.save_dialogue_context(self.project_root, context):
+                            self.dialogue_context_saved.emit()
+
+                    translate_kwargs["dialogue_context_callback"] = save_context
+                    translate_kwargs["project_root"] = self.project_root
 
                 total_cues = len(self.segments) if self.segments else 0
                 if not total_cues and self.srt_text:
@@ -1010,6 +1021,7 @@ class PrepareWorkflowWorker(QThread):
         force_transcription=False,
         asr_options=None,
         subtitle_presentation=None,
+        analyze_dialogue_context=None,
     ):
         super().__init__()
         self.workspace_root = workspace_root
@@ -1033,6 +1045,7 @@ class PrepareWorkflowWorker(QThread):
         self.force_remote_api = bool(force_remote_api)
         self.force_transcription = bool(force_transcription)
         self.subtitle_presentation = subtitle_presentation
+        self.analyze_dialogue_context = analyze_dialogue_context
         self.asr_options = dict(asr_options) if isinstance(asr_options, dict) else asr_options
 
     def run(self):
@@ -1078,6 +1091,7 @@ class PrepareWorkflowWorker(QThread):
                         "whisper_model_name": self.whisper_model_name,
                         "transcription_engine": self.transcription_engine,
                         "speaker_diarization": self.speaker_diarization,
+                        "analyze_dialogue_context": self.analyze_dialogue_context,
                         "speaker_diarization_num_speakers": self.speaker_diarization_num_speakers,
                         "skip_translation": self.skip_translation,
                         "force_transcription": self.force_transcription,
@@ -1120,6 +1134,7 @@ class PrepareWorkflowWorker(QThread):
                     whisper_model_name=self.whisper_model_name,
                     transcription_engine=self.transcription_engine,
                     speaker_diarization=self.speaker_diarization,
+                    analyze_dialogue_context=self.analyze_dialogue_context,
                     speaker_diarization_num_speakers=self.speaker_diarization_num_speakers,
                     skip_translation=self.skip_translation,
                     force_transcription=self.force_transcription,
@@ -1163,6 +1178,8 @@ class VoiceOverWorker(QThread):
         self.source_language = source_language
         self.target_language = target_language
         self.elevenlabs_model_id = elevenlabs_model_id
+        self.reading_rhythm_options = None
+        self.reading_rhythm_fit = None
         self._is_cancelled = False
         self.workflow = None
 
@@ -1224,15 +1241,7 @@ class VoiceOverWorker(QThread):
                     voice_payload,
                     timeout=3600,
                 )
-                if self._is_cancelled:
-                    return
                 result = response.get("result", {})
-                self.finished.emit(
-                    result.get("voice_track", ""),
-                    result.get("mixed_path", ""),
-                    result.get("segments", []),
-                    "",
-                )
             else:
                 from workflows.voice_workflow import VoiceWorkflow
                 workflow = VoiceWorkflow(self.workspace_root)
@@ -1261,26 +1270,41 @@ class VoiceOverWorker(QThread):
                 if any(name.startswith("omnivoice:") for name in selected_voice_names):
                     workflow_kwargs["target_language"] = self.target_language
                 result = workflow.run(**workflow_kwargs)
-                if self._is_cancelled:
-                    return
-                self.finished.emit(
-                    result.get("voice_track", ""),
-                    result.get("mixed_path", ""),
-                    result.get("segments", []),
-                    "",
-                )
+            if self._is_cancelled:
+                return
+            voice_track = result.get("voice_track", "")
+            voices = result.get("segments", [])
+            if self.reading_rhythm_options is not None and voice_track and voices:
+                voice_track = self._fit_reading_rhythm(voice_track, voices)
+            if not self._is_cancelled:
+                self.finished.emit(voice_track, result.get("mixed_path", ""), voices, "")
         except Exception as exc:
             if self._is_cancelled:
                 return
             print(f"[VoiceOverWorker ERROR] {str(exc)}")
             self.finished.emit("", "", [], str(exc))
 
+    def _fit_reading_rhythm(self, voice_track, voices):
+        from services.reading_rhythm import fit_reading_rhythm
+        from services.voice_edit_service import merge_generated_voice_segments
+        from video_processor import get_video_duration
+
+        options = self.reading_rhythm_options
+        source_path = options["source_path"]
+        duration = float(get_video_duration(source_path) or 0) if source_path else 0.0
+        rows = options["subtitles"]
+        merge_generated_voice_segments(rows, voices)
+        fit = fit_reading_rhythm(rows, voices, duration, options["warps"], auto_extend=options["auto_extend"])
+        voice_track = fit.rebuild_voice(voice_track)
+        self.reading_rhythm_fit = fit
+        return voice_track
+
 
 class FinalExportWorker(QThread):
     finished = Signal(str, str)
     progress = Signal(int, str)
 
-    def __init__(self, workspace_root, video_path, output_path, mode, srt_path="", ass_path="", audio_path="", subtitle_style=None, output_quality="source", output_fps="source", output_ratio="source", output_scale_mode="fit", output_fill_focus_x=0.5, output_fill_focus_y=0.5, video_filter_state=None, original_audio_gain_db=0.0, project_state_path="", project_temp_dir="", video_quality="medium", parent=None):
+    def __init__(self, workspace_root, video_path, output_path, mode, srt_path="", ass_path="", audio_path="", subtitle_style=None, output_quality="source", output_fps="source", output_ratio="source", output_scale_mode="fit", output_fill_focus_x=0.5, output_fill_focus_y=0.5, video_filter_state=None, original_audio_gain_db=0.0, project_state_path="", project_temp_dir="", video_quality="medium", parent=None, *, audio_quality=None):
         super().__init__(parent)
         self.workspace_root = workspace_root
         self.video_path = video_path
@@ -1301,6 +1325,7 @@ class FinalExportWorker(QThread):
         self.project_state_path = project_state_path
         self.project_temp_dir = project_temp_dir
         self.video_quality = video_quality
+        self.audio_quality = audio_quality
 
     def run(self):
         try:
@@ -1330,6 +1355,7 @@ class FinalExportWorker(QThread):
                         "project_state_path": self.project_state_path,
                         "project_temp_dir": self.project_temp_dir,
                         "video_quality": self.video_quality,
+                        "audio_quality": self.audio_quality,
                     },
                     timeout=18000,
                 )
@@ -1358,6 +1384,7 @@ class FinalExportWorker(QThread):
                     project_temp_dir=self.project_temp_dir,
                     on_progress=self.progress.emit,
                     video_quality=self.video_quality,
+                    audio_quality=self.audio_quality,
                 )
                 self.finished.emit(output_path, "")
         except Exception as exc:
@@ -1418,20 +1445,15 @@ class SegmentAudioPreviewWorker(QThread):
                 model_id=model_id,
                 language_code=language_code if v_provider in {"elevenlabs", "omnivoice"} else None,
             )
+            base_wav_path = os.path.join(cache_temp_dir, f"seg_{self.index:04d}_{cache_key[:16]}_base.wav")
+            staging_wav_path = base_wav_path
             if is_elevenlabs:
-                base_wav_path = os.path.join(cache_temp_dir, f"seg_{self.index:04d}_{cache_key[:16]}_base.wav")
                 staging_wav_path = os.path.join(cache_temp_dir, f"seg_{self.index:04d}_{cache_key[:16]}_work.wav")
                 try:
                     if os.path.exists(staging_wav_path):
                         os.remove(staging_wav_path)
                 except OSError:
                     pass
-            elif v_provider == "omnivoice":
-                base_wav_path = os.path.join(cache_temp_dir, f"seg_{self.index:04d}_{cache_key[:16]}_base.wav")
-                staging_wav_path = base_wav_path
-            else:
-                base_wav_path = os.path.join(cache_temp_dir, f"seg_{self.index:04d}_base.wav")
-                staging_wav_path = base_wav_path
             synthesize_kwargs = dict(
                 text=self.text,
                 wav_path=staging_wav_path,

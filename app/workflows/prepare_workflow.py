@@ -285,12 +285,8 @@ class PrepareWorkflow:
 
     @staticmethod
     def _should_run_diarization_parallel(*, is_sensevoice: bool) -> bool:
-        """Only overlap CPU diarization with ASR that does not consume CPU."""
-        if is_sensevoice:
-            return False
-        if is_remote_profile():
-            return True
-        return str(os.getenv("CAPCAP_DEVICE", "") or "").strip().lower() == "cuda"
+        """Keep local ASR and Nemotron from competing for the GPU."""
+        return not is_sensevoice and is_remote_profile()
 
     @staticmethod
     def _apply_speaker_labels(segments: list[dict], speaker_turns: list[dict]) -> list[dict]:
@@ -318,6 +314,8 @@ class PrepareWorkflow:
                     best_speaker = str(turn.get("speaker", "") or "").strip()
             if best_speaker:
                 item["speaker"] = best_speaker
+                if isinstance(item.get("metadata"), dict):
+                    item["metadata"] = dict(item["metadata"], speaker=best_speaker)
             labeled.append(item)
         return labeled
 
@@ -336,6 +334,7 @@ class PrepareWorkflow:
         transcription_engine: str = "whisper",
         speaker_diarization: bool = False,
         speaker_diarization_num_speakers: int = -1,
+        analyze_dialogue_context: bool | None = None,
         skip_translation: bool = False,
         prefetch_voice_name: str = "",
         prefetch_voice_speed: float = 1.0,
@@ -368,12 +367,6 @@ class PrepareWorkflow:
         elevenlabs_model_id = str(elevenlabs_model_id or os.getenv("ELEVENLABS_MODEL") or "eleven_turbo_v2_5").strip()
         is_ocr = transcription_engine == "ocr"
         speaker_diarization = bool(speaker_diarization and not is_ocr)
-        try:
-            speaker_diarization_num_speakers = int(speaker_diarization_num_speakers)
-        except (TypeError, ValueError):
-            speaker_diarization_num_speakers = -1
-        if speaker_diarization_num_speakers < 2:
-            speaker_diarization_num_speakers = -1
         is_sensevoice = transcription_engine == "sensevoice"
         is_capcut = transcription_engine == "capcut"
         # Capture Whisper's options once for this job so configuration changes
@@ -441,6 +434,18 @@ class PrepareWorkflow:
         translation_fallback_notice = ""
         translation_active = False
 
+        def _save_dialogue_context(context: str) -> bool:
+            return ProjectService.save_dialogue_context(project_state.project_root, context)
+
+        def _character_translation_context():
+            if analyze_dialogue_context is None:
+                return ""
+            if not analyze_dialogue_context:
+                return "__SKIP__"
+            from services.character_workspace import prepare_guidance
+            _report_step("translation", "Preparing characters and context...", 0)
+            return prepare_guidance(project_state.project_root, raw_segments, source_language, target_language)
+
         def _on_translate_status(provider, message):
             nonlocal translation_fallback_notice
             if message:
@@ -456,7 +461,7 @@ class PrepareWorkflow:
         project_state.set_setting("audio_handling_mode", audio_handling_mode)
         project_state.set_setting("transcription_engine", transcription_engine)
         project_state.set_setting("speaker_diarization_enabled", speaker_diarization)
-        project_state.set_setting("speaker_diarization_num_speakers", speaker_diarization_num_speakers)
+        project_state.set_setting("speaker_diarization_num_speakers", -1)
         self.project_service.save_project(project_state)
 
         if is_ocr:
@@ -674,7 +679,7 @@ class PrepareWorkflow:
             diarization_signature = ""
             diarization_started = 0.0
             if speaker_diarization:
-                print("\n--- Step 1.75: Detecting speakers (Sherpa-ONNX) ---")
+                print("\n--- Step 1.75: Detecting speakers (Nemotron-3) ---")
                 if step_callback:
                     step_callback("diarization")
                 project_state.set_step_status("diarize", "running")
@@ -682,9 +687,7 @@ class PrepareWorkflow:
                 from services import SpeakerDiarizationService
                 diarization_signature = self._speaker_diarization_signature(
                     audio_output_path,
-                    SpeakerDiarizationService.cache_key(
-                        num_speakers=speaker_diarization_num_speakers
-                    ),
+                    SpeakerDiarizationService.cache_key(),
                 )
                 cached_signature = str(project_state.settings.get("speaker_diarization_signature", "") or "")
                 cached_turns_path = project_state.artifacts.get("speaker_diarization", "")
@@ -701,19 +704,11 @@ class PrepareWorkflow:
                     self.project_service.save_project(project_state)
                 else:
                     diarization_started = time.perf_counter()
-                    # GPU Whisper and remote ASR do not compete for the CPU
-                    # used by Sherpa diarization.  Keep CPU Whisper and
-                    # SenseVoice sequential so they remain responsive.
                     use_parallel_diarization = self._should_run_diarization_parallel(
                         is_sensevoice=is_sensevoice
                     )
                     if use_parallel_diarization:
-                        execution_mode = "remote ASR" if is_remote_profile() else "GPU Whisper"
-                        cluster_label = (
-                            f"fixed at {speaker_diarization_num_speakers} speaker(s)"
-                            if speaker_diarization_num_speakers >= 2 else "auto clustering"
-                        )
-                        print(f"[Diarization] Running in parallel with {execution_mode} ({cluster_label}).")
+                        print("[Diarization] Running in parallel with remote ASR.")
                         diarization_executor = concurrent.futures.ThreadPoolExecutor(
                             max_workers=1,
                             thread_name_prefix="speaker-diarization",
@@ -721,21 +716,14 @@ class PrepareWorkflow:
                         diarization_future = diarization_executor.submit(
                             SpeakerDiarizationService().diarize,
                             audio_output_path,
-                            num_speakers=speaker_diarization_num_speakers,
                         )
                     else:
-                        cluster_label = (
-                            f"fixed at {speaker_diarization_num_speakers} speaker(s)"
-                            if speaker_diarization_num_speakers >= 2 else "auto clustering"
-                        )
-                        print(
-                            "[Diarization] Running sequentially to avoid CPU contention with ASR "
-                            f"({cluster_label})."
-                        )
-                        speaker_turns = SpeakerDiarizationService().diarize(
-                            audio_output_path,
-                            num_speakers=speaker_diarization_num_speakers,
-                        )
+                        try:
+                            speaker_turns = SpeakerDiarizationService().diarize(audio_output_path)
+                        except RuntimeError:
+                            project_state.set_step_status("diarize", "failed")
+                            self.project_service.save_project(project_state)
+                            raise
                         self.project_service.save_json_artifact(
                             project_state,
                             "speaker_diarization",
@@ -762,7 +750,7 @@ class PrepareWorkflow:
             transcribe_started = time.perf_counter()
             project_state.set_step_status("transcribe", "running")
             self.project_service.save_project(project_state)
-            transcription_signature_mode = f"{audio_mode_key}|asr-merge-v4"
+            transcription_signature_mode = f"{audio_mode_key}|asr-merge-v4|speech-timing-v1"
             if str(transcription_engine or "whisper").strip().lower() not in {
                 "sensevoice", "capcut", "ocr",
             }:
@@ -803,6 +791,9 @@ class PrepareWorkflow:
                 else:
                     print(f"[Prepare Workflow] Reusing cached {engine_name} transcript. Generate did not transcribe again.")
             else:
+                from services.speech_timing import SpeechTiming
+
+                speech_timing = SpeechTiming(working_audio_path)
                 audio_duration = self.chunking_service.probe_wav_duration(working_audio_path)
                 print(f"[ASR] Working audio duration: {audio_duration:.2f}s")
                 if is_sensevoice:
@@ -842,6 +833,7 @@ class PrepareWorkflow:
                     print("[ASR] Using chunked transcription (VAD silence detection).")
                     if (
                         not skip_translation
+                        and analyze_dialogue_context is None
                         and self._should_enable_asr_translate_streaming(translator_ai=translator_ai)
                     ):
                         streamed_translation_enabled = True
@@ -855,6 +847,12 @@ class PrepareWorkflow:
                         streamed_translation_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
                         pending_stream_segments = []
                         emitted_stream_count = 0
+                        streamed_context_saved = False
+
+                        def _save_streamed_dialogue_context(context: str) -> None:
+                            nonlocal streamed_context_saved
+                            if not streamed_context_saved:
+                                streamed_context_saved = _save_dialogue_context(context)
 
                         def _submit_stream_batch(batch_start: int, batch_segments: list[dict]) -> None:
                             if not batch_segments:
@@ -872,6 +870,7 @@ class PrepareWorkflow:
                                 optimize_subtitles=optimize_subtitles,
                                 style_instruction=project_state.translator_style,
                                 status_callback=_on_translate_status,
+                                dialogue_context_callback=_save_streamed_dialogue_context,
                             )
                             streamed_translation_futures.append((int(batch_start), future))
 
@@ -903,7 +902,7 @@ class PrepareWorkflow:
                             if stable_limit <= emitted_stable_count:
                                 return
                             new_stable = regrouped_partial[emitted_stable_count:stable_limit]
-                            pending_stream_segments.extend([dict(seg) for seg in new_stable])
+                            pending_stream_segments.extend(speech_timing.align(new_stable))
                             emitted_stable_count = stable_limit
                             _flush_pending_stream_segments(force=False)
                     else:
@@ -923,7 +922,7 @@ class PrepareWorkflow:
                     if streamed_translation_enabled:
                         remaining_segments = raw_segments[emitted_stable_count:]
                         if remaining_segments:
-                            pending_stream_segments.extend([dict(seg) for seg in remaining_segments])
+                            pending_stream_segments.extend(speech_timing.align(remaining_segments))
                         _flush_pending_stream_segments(force=True)
                 else:
                     print("[ASR] Using standard single-pass transcription for short audio.")
@@ -941,6 +940,7 @@ class PrepareWorkflow:
                     project_state.set_step_status("transcribe", "failed")
                     self.project_service.save_project(project_state)
                     raise RuntimeError("Transcription failed.")
+                raw_segments = speech_timing.align(raw_segments)
                 segment_models = self.segment_service.transcript_dicts_to_models(raw_segments)
                 project_state.set_setting("transcription_signature", transcription_signature)
                 project_state.set_setting("transcript_imported", False)
@@ -969,6 +969,8 @@ class PrepareWorkflow:
                     diarization_executor.shutdown(wait=True)
             if speaker_turns:
                 raw_segments = self._apply_speaker_labels(raw_segments, speaker_turns)
+                from services.character_workspace import apply_speaker_overrides, load_workspace
+                raw_segments = apply_speaker_overrides(raw_segments, load_workspace(project_state.project_root))
                 segment_models = self.segment_service.transcript_dicts_to_models(raw_segments)
                 labeled_count = sum(
                     1 for segment in raw_segments if str(segment.get("speaker", "") or "").strip()
@@ -1121,6 +1123,7 @@ class PrepareWorkflow:
                             streamed_translation_executor = None
 
                 total_trans_cues = max(1, len(raw_segments))
+                character_guidance = _character_translation_context() if translator_ai else "__SKIP__"
 
                 def _on_translate_batch(start_idx: int, batch_segments: list[dict]) -> None:
                     if tts_prefetch_enabled and batch_segments:
@@ -1159,6 +1162,9 @@ class PrepareWorkflow:
                             style_instruction=project_state.translator_style,
                             batch_callback=_on_translate_batch,
                             status_callback=_on_translate_status,
+                            dialogue_context_callback=_save_dialogue_context,
+                            context_guidance=character_guidance,
+                            project_root=project_state.project_root,
                         )
                         segment_models = self.segment_service.apply_translations(segment_models, translated_segments)
                         self.project_service.save_segment_artifact(
@@ -1180,6 +1186,9 @@ class PrepareWorkflow:
                         style_instruction=project_state.translator_style,
                         batch_callback=_on_translate_batch,
                         status_callback=_on_translate_status,
+                        dialogue_context_callback=_save_dialogue_context,
+                        context_guidance=character_guidance,
+                            project_root=project_state.project_root,
                     )
                     segment_models = self.segment_service.apply_translations(segment_models, translated_segments)
                     self.project_service.save_segment_artifact(
@@ -1199,6 +1208,7 @@ class PrepareWorkflow:
                 if provider_counts:
                     dominant_provider = max(provider_counts, key=provider_counts.get)
                     project_state.set_setting("translation_provider", dominant_provider)
+                project_state.set_setting("use_original_subtitles", False)
                 project_state.set_step_status("translate_raw", "done")
                 project_state.set_step_status("refine_translation", "done" if optimize_subtitles else "skipped")
                 self.project_service.save_project(project_state)
@@ -1226,9 +1236,10 @@ class PrepareWorkflow:
 
         print("\n--- Step 5: Generating Vietnamese Subtitle ---")
         translated_subtitle_started = time.perf_counter()
-        self.engine_runtime.generate_srt(segment_models, srt_translated_path)
+        if not skip_translation or not project_state.artifacts.get("translation_final"):
+            self.engine_runtime.generate_srt(segment_models, srt_translated_path)
+            project_state.set_artifact("subtitle_translated_srt", srt_translated_path)
         translated_subtitle_elapsed = time.perf_counter() - translated_subtitle_started
-        project_state.set_artifact("subtitle_translated_srt", srt_translated_path)
         from app.subtitle_presentation import KEY, build_secondary, config, read_srt
         presentation = config(subtitle_presentation if subtitle_presentation is not None else project_state.settings.get(KEY))
         if presentation["mode"] == "bilingual":

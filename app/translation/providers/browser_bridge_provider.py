@@ -47,12 +47,18 @@ class BrowserBridgeRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def _send_json(self, status_code: int, data: dict):
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
-        self.send_response(status_code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self._send_cors_headers()
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(status_code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self._send_cors_headers()
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except ConnectionError as exc:
+            # An extension poll/heartbeat may be aborted while its reply is
+            # being written. The connection cannot carry a second 500 response.
+            self.close_connection = True
+            self.log_message("Client disconnected during %s %s (%s)", self.command, self.path, type(exc).__name__)
 
     def _read_json_body(self) -> dict:
         try:
@@ -588,6 +594,7 @@ class BrowserBridgePolisherProvider:
     """AI translation provider routing prompts to browser web chats via extension bridge."""
 
     CONNECT_WAIT_SECONDS: float = 20.0
+    supports_context_updates = True
     MIN_GENERATE_TIMEOUT_SECONDS: float = 240.0
 
     def __init__(
@@ -619,6 +626,7 @@ class BrowserBridgePolisherProvider:
         self._parallel_completed_cues = 0
         self._parallel_stopping = False
         self._worker_sessions = {}
+        self._prompt_scope = uuid.uuid4().hex
         self._bridge_server = bridge_server
 
     def _get_server(self) -> BrowserBridgeServer | RemoteBridgeClient:
@@ -664,6 +672,7 @@ class BrowserBridgePolisherProvider:
         with self._pending_lock:
             self._parallel_stopping = False
             self._parallel_completed_cues = 0
+            self._prompt_scope = uuid.uuid4().hex
             if self.parallel_batches:
                 self._get_server().update_sync_state(completed_cues=0, progress_percent=0)
 
@@ -677,6 +686,8 @@ class BrowserBridgePolisherProvider:
         is_canceled=None,
         fresh_chat=False,
         expected_cues=0,
+        json_reply_key="",
+        context_updates=None,
     ) -> str:
         server = self._get_server()
         s_clean = (system_msg or "").strip()
@@ -687,6 +698,9 @@ class BrowserBridgePolisherProvider:
             prompt = u_clean
         else:
             prompt = s_clean
+        if context_updates:
+            additions = '\n'.join(item['text'] for item in context_updates)
+            prompt = f'{s_clean}\n\n### Approved context additions\n{additions}\n\n{u_clean}'
 
         # Check if extension is connected; wait up to CONNECT_WAIT_SECONDS
         wait_start = time.monotonic()
@@ -705,6 +719,7 @@ class BrowserBridgePolisherProvider:
             if self.parallel_batches and operation == "batch" and self._parallel_stopping:
                 raise TranslationProviderError("Parallel browser translation was stopped.")
             pooled = self.parallel_batches and operation == "batch"
+            isolated = pooled or operation == "summary"
             session_id = self._session_id
             if pooled:
                 worker_id = threading.get_ident()
@@ -715,18 +730,27 @@ class BrowserBridgePolisherProvider:
                     "platform": self.platform,
                     "temporary_chat": self.temporary_chat,
                     "session_id": session_id,
-                    "isolated": pooled,
-                    "keep_open": pooled,
-                    "new_chat": pooled or fresh_chat,
+                    "isolated": isolated,
+                    "keep_open": isolated,
+                    "new_chat": bool(fresh_chat),
                     "prompt": prompt,
+                    # Keep the complete prompt for older extensions. Updated
+                    # content scripts omit shared rules only after verifying
+                    # that the same conversation has already received them.
+                    **({"reuse_chat": True, "shared_prompt": s_clean, "batch_prompt": u_clean,
+                        "prompt_scope": self._prompt_scope}
+                       if operation == "batch" else {}),
                     "operation": operation,
+                    **({'context_updates': context_updates} if context_updates is not None else {}),
                     "expected_cues": expected_cues,
+                    **({"json_reply_key": json_reply_key} if json_reply_key else {}),
                 },
                 timeout=timeout,
             )
             self._pending_task_ids.add(task_id)
         print(f"[Browser AI] Dispatch task={task_id} session={session_id} platform={self.platform} "
-              f"operation={operation} fresh_chat={pooled or fresh_chat} expected_cues={expected_cues} timeout={timeout}s", flush=True)
+              f"operation={operation} fresh_chat={bool(fresh_chat)} reuse_chat={operation == 'batch'} "
+              f"expected_cues={expected_cues} timeout={timeout}s", flush=True)
         try:
             task_wait_start = time.monotonic()
             while not event.wait(timeout=0.2):
@@ -756,6 +780,24 @@ class BrowserBridgePolisherProvider:
         print(f"[Browser AI] Reply task={task_id} session={session_id} chars={len(text)} "
               f"elapsed={time.monotonic() - task_wait_start:.2f}s diagnostics={result.get('error', '')}", flush=True)
         return text
+
+    def run_video_analysis(self, generate, source, *, progress, is_canceled, json_reply_key):
+        server = self._get_server()
+
+        def request(*, system_msg, user_msg, timeout, **_):
+            return self._execute_prompt_on_browser(
+                system_msg=system_msg, user_msg=user_msg, operation="summary",
+                timeout=max(timeout, self.MIN_GENERATE_TIMEOUT_SECONDS),
+                is_canceled=is_canceled, fresh_chat=True, json_reply_key=json_reply_key,
+            )
+
+        try:
+            return generate(source, request, progress=progress, is_canceled=is_canceled)
+        finally:
+            server.enqueue_fire_and_forget_task({
+                "type": "cleanup_session", "platform": self.platform,
+                "session_id": self._session_id, "close_owned": True,
+            })
 
     def generate_text(
         self,
@@ -853,6 +895,10 @@ class BrowserBridgePolisherProvider:
             if not kwargs.get("_defer_progress"):
                 server.update_sync_state(**initial_state)
 
+        tracker = getattr(self, 'context_revisions', None) if not kwargs.get('_disable_context_updates') else None
+        context_history = None
+        if tracker is not None:
+            _record, context_history = tracker.snapshot(batch_number, start_offset, source_texts, source_speakers)
         system_msg, user_msg = self._build_messages(
             source_texts=source_texts,
             translated_texts=translated_texts,
@@ -861,8 +907,14 @@ class BrowserBridgePolisherProvider:
             target_lang=target_lang,
             style_instruction=style_instruction,
             custom_system_prompt=custom_system_prompt,
-            context_guidance=context_guidance,
+            context_guidance=kwargs.get("_base_context_guidance", context_guidance),
         )
+        batch_context = str(kwargs.get("_batch_context_guidance") or "").strip()
+        if batch_context:
+            user_msg = batch_context + "\n\n" + user_msg
+        if tracker is not None:
+            from ..context_updates import INSTRUCTIONS
+            system_msg += '\n\n' + INSTRUCTIONS
 
         last_error = ""
         last_exc = None
@@ -879,10 +931,16 @@ class BrowserBridgePolisherProvider:
                     is_canceled=is_canceled,
                     fresh_chat=attempt > 1 or kwargs.get("_fresh_chat", False),
                     expected_cues=len(source_texts),
+                    **({'context_updates': context_history} if tracker is not None else {}),
                 )
                 if not text:
                     raise Exception("Empty response text")
 
+                parsed = None
+                if tracker is not None:
+                    from ..context_updates import parse_batch_reply
+                    parsed = parse_batch_reply(text, len(source_texts), tracking=True, allow_plain=True)
+                    text = '\n'.join(f'{i}. {line}' for i, line in enumerate(parsed, 1))
                 numbered_items = parse_numbered_line_items(text)
                 if not numbered_items:
                     plain_lines = [ln.strip() for ln in text.replace("\r\n", "\n").splitlines() if ln.strip()]
@@ -906,7 +964,7 @@ class BrowserBridgePolisherProvider:
                         f"parsed={len(actual_ids)}, missing_ids={missing_ids}, unexpected_ids={unexpected_ids}, "
                         f"id_tail={actual_ids[-8:]}"
                     )
-                lines = [line for _number, line in numbered_items]
+                lines = parsed if parsed is not None else [line for _number, line in numbered_items]
                 if not validate_texts(lines, expected):
                     raise TranslationValidationError(
                         f"Expected {expected} lines, got {len(lines)}"
@@ -949,6 +1007,8 @@ class BrowserBridgePolisherProvider:
                                 batch_number=batch_number, total_batches=total_batches,
                                 start_offset=start_offset + lo, total_cues=total_cues,
                                 _no_split=True, _fresh_chat=True, _defer_progress=True,
+                                _disable_context_updates=True,
+                                **{key: kwargs[key] for key in ("_base_context_guidance", "_batch_context_guidance") if key in kwargs},
                             )
                             recovered.extend(result)
                         with self._pending_lock:
@@ -1003,4 +1063,5 @@ class BrowserBridgePolisherProvider:
             style_instruction=style_instruction,
             custom_system_prompt=custom_system_prompt,
             context_guidance=context_guidance,
+            contract_in_user=True,
         )

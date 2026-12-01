@@ -57,6 +57,9 @@ class TranslationOrchestrator:
         batch_callback=None,
         status_callback=None,
         is_canceled=None,
+        dialogue_context_callback=None,
+        use_speaker_tags: bool = True,
+        project_root: str = "",
     ) -> TranslationResult:
         if not segments:
             return TranslationResult(success=False, errors=["No segments to translate."], stage="input")
@@ -77,7 +80,7 @@ class TranslationOrchestrator:
                     m = re.match(r"^\[(SPEAKER_\w+|Speaker \w+)\]\s*:?\s*(.*)$", txt, re.IGNORECASE)
                     if m:
                         source_speakers[idx] = m.group(1).strip()
-            has_speakers = any(bool(spk) for spk in source_speakers)
+            has_speakers = use_speaker_tags and any(bool(spk) for spk in source_speakers)
             unique_speakers = sorted(set(spk for spk in source_speakers if spk))
             labeled_count = sum(1 for spk in source_speakers if spk)
             normalized_src = self._normalize_source_language(src_lang)
@@ -164,6 +167,8 @@ class TranslationOrchestrator:
                                 max_cues=300,
                             )
                             if context_guidance:
+                                if dialogue_context_callback:
+                                    dialogue_context_callback(context_guidance)
                                 print(f"[AI Translation] Learned dialogue context ({len(context_guidance.splitlines())} lines):")
                                 for line in context_guidance.splitlines():
                                     if line.strip():
@@ -174,6 +179,12 @@ class TranslationOrchestrator:
                         if is_canceled and is_canceled():
                             raise InterruptedError("Translation canceled by user.")
 
+                        polisher.context_revisions = None
+                        if context_guidance and getattr(polisher, 'supports_context_updates', False) is True:
+                            from .context_updates import ContextRevisions
+                            polisher.context_revisions = ContextRevisions(segments, context_guidance, project_root, dialogue_context_callback)
+                            if not polisher.context_revisions.enabled:
+                                polisher.context_revisions = None
                         translated_texts, providers_used, batch_warnings = self._run_ai_batches(
                             polisher=polisher,
                             provider_type=provider_type,
@@ -573,6 +584,36 @@ class TranslationOrchestrator:
     def result_to_srt(self, result: TranslationResult) -> str:
         return to_srt(result.segments)
 
+    def summarize_video(self, transcript, *, override_provider="", progress, is_canceled):
+        from .video_summary import generate_video_summary
+
+        return self._run_video_analysis(generate_video_summary, transcript, override_provider, progress, is_canceled,
+                                        json_reply_key="summary")
+
+    def suggest_video_hooks(self, summary, *, override_provider="", progress, is_canceled):
+        from .video_summary import generate_video_hooks
+
+        return self._run_video_analysis(generate_video_hooks, summary, override_provider, progress, is_canceled,
+                                        json_reply_key="hooks")
+
+    def write_video_recap(self, source, *, override_provider="", progress, is_canceled):
+        from .video_recap import generate_video_recap
+
+        return self._run_video_analysis(generate_video_recap, source, override_provider, progress, is_canceled,
+                                        json_reply_key="segments")
+
+    def _run_video_analysis(self, generate, source, override_provider, progress, is_canceled, *, json_reply_key):
+        if override_provider in {"google", "bing"}:
+            raise TranslationConfigError("Select an AI provider in Settings.")
+        provider_type, provider = self._resolve_ai_provider(override_provider)
+        if not provider.is_configured():
+            raise TranslationConfigError(f"AI provider '{provider_type}' is not configured. Check Settings.")
+        if isinstance(provider, BrowserBridgePolisherProvider):
+            return provider.run_video_analysis(
+                generate, source, progress=progress, is_canceled=is_canceled, json_reply_key=json_reply_key,
+            )
+        return generate(source, provider.generate_text, progress=progress, is_canceled=is_canceled)
+
     def extract_dialogue_context(
         self,
         segments: list[dict],
@@ -852,6 +893,12 @@ class TranslationOrchestrator:
             speaker_batch = batch_item[3] if len(batch_item) > 3 else None
 
             current_guidance = build_rolling_context_guidance(ledger)
+            browser_context = {}
+            if (provider_type or "").strip().lower() in ("browser_ai", "gemini_web", "chatgpt_web"):
+                browser_context = {
+                    "_base_context_guidance": context_guidance,
+                    "_batch_context_guidance": build_rolling_context_guidance(ledger, include_base_context=False),
+                }
 
             batch_result, batch_warnings, provider_name = self._translate_ai_batch(
                 polisher=polisher,
@@ -867,16 +914,23 @@ class TranslationOrchestrator:
                 style_instruction=style_instruction,
                 custom_system_prompt=custom_system_prompt,
                 context_guidance=current_guidance,
+                **browser_context,
                 max_tokens=max_tokens,
                 timeout=batch_timeout,
                 is_canceled=is_canceled,
             )
             translated_texts.extend(batch_result)
+            tracker = getattr(polisher, 'context_revisions', None)
+            if tracker is not None and getattr(polisher, 'supports_context_updates', False) is True:
+                tracker.commit(idx + 1, batch_result)
             warnings.extend(batch_warnings)
             if provider_name:
                 providers_used.add(provider_name)
 
-            update_ledger_from_batch(ledger, source_batch, batch_result)
+            if tracker is not None and getattr(polisher, 'supports_context_updates', False) is True:
+                ledger.set_preceding_cues(list(zip(source_batch, batch_result))[-4:])
+            else:
+                update_ledger_from_batch(ledger, source_batch, batch_result)
 
             if batch_callback is not None and base_segments is not None:
                 self._emit_batch_callback(
@@ -973,7 +1027,9 @@ class TranslationOrchestrator:
         executor = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, max_workers))
         try:
             future_to_idx = {}
-            for idx, batch_item in enumerate(batches):
+            next_submit, next_commit = 0, 0
+            def submit(idx):
+                batch_item = batches[idx]
                 source_batch = batch_item[0]
                 translated_batch = batch_item[1]
                 max_tokens = batch_item[2]
@@ -999,8 +1055,10 @@ class TranslationOrchestrator:
                     is_canceled=is_canceled,
                 )
                 future_to_idx[future] = idx
+                return future
 
-            remaining = set(future_to_idx.keys())
+            remaining = {submit(idx) for idx in range(min(max_workers, len(batches)))}
+            next_submit = len(remaining)
             while remaining:
                 if is_canceled and is_canceled():
                     for f in remaining:
@@ -1042,6 +1100,14 @@ class TranslationOrchestrator:
                         translated_texts_map[idx] = batches[idx][1]
                 if batch_error is not None:
                     raise batch_error
+                tracker = getattr(polisher, 'context_revisions', None)
+                while next_commit in translated_texts_map:
+                    if tracker is not None and getattr(polisher, 'supports_context_updates', False) is True:
+                        tracker.commit(next_commit + 1, translated_texts_map[next_commit])
+                    next_commit += 1
+                while len(remaining) < max_workers and next_submit < len(batches):
+                    remaining.add(submit(next_submit))
+                    next_submit += 1
         finally:
             try:
                 if hasattr(polisher, "cancel_pending"):
